@@ -421,6 +421,21 @@ internal class CohortScriptToolsTests : UnitTests
         Assert.That(((AggregateFilterContainer)set.RootFilterContainer).GetFilters().Select(f => f.Name), Is.EqualTo(new[] { "Own" }));
     }
 
+    // ---- a reserved parameter name
+
+    [Test]
+    public void AParameterNameRdmpReservesGetsAWarningAndNoProblem()
+    {
+        var file = ScriptFile(Script(CreateLine,
+            "AddCohortParameter CohortIdentificationConfiguration:$cic1 \"@projectnumber\" \"DECLARE @projectnumber AS int\" \"7\" null"));
+
+        var check = new ExecuteCommandCheckCohortScript(Quiet(), file);
+        check.Execute();
+
+        Assert.That(check.Warnings.Select(w => w.Reason), Is.EqualTo(new[] { CohortScriptRefusal.ReservedParameterName }),
+            "The check should pass the script and warn about the name.");
+    }
+
     // ---- Top X
 
     // RDMP 9.3.0 writes no ORDER BY in a cohort set's query, so a column to order by does not fix the patients

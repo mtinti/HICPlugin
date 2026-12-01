@@ -253,6 +253,38 @@ internal class CohortScriptRebuildTests : UnitTests
         });
     }
 
+    // RDMP marks a parameter with a reserved name as a problem in its tree, but saves it and uses it
+    [Test]
+    public void AFilterParameterWithANameRdmpReservesSurvivesARoundTrip()
+    {
+        var original = new CohortIdentificationConfiguration(Repository, $"Reserved name {Guid.NewGuid():N}");
+        original.CreateRootContainerIfNotExists();
+        var set = new Rdmp.Core.Curation.Data.Aggregation.AggregateConfiguration(Repository, _catalogue, "Set") { CountSQL = null };
+        set.SaveToDatabase();
+        _ = new Rdmp.Core.Curation.Data.Aggregation.AggregateDimension(Repository, _identifier, set);
+        original.EnsureNamingConvention(set);
+        original.RootCohortAggregateContainer.AddChild(set, 0);
+        var container = new Rdmp.Core.Curation.Data.Aggregation.AggregateFilterContainer(Repository, FilterContainerOperation.AND);
+        set.RootFilterContainer_ID = container.ID;
+        set.SaveToDatabase();
+        var filter = new Rdmp.Core.Curation.Data.Aggregation.AggregateFilter(Repository, "In the project", container) { WhereSQL = "project = @projectnumber" };
+        filter.SaveToDatabase();
+        var parameter = filter.GetFilterFactory().CreateNewParameter(filter, "DECLARE @projectnumber AS int");
+        parameter.Value = "7";
+        parameter.SaveToDatabase();
+        Assert.That(AnyTableSqlParameter.HasProhibitedName(parameter), Is.True, "The fixture should use a name RDMP reserves.");
+
+        var rebuilt = RoundTrip(original);
+
+        var made = rebuilt.RootCohortAggregateContainer.GetAggregateConfigurations().Single()
+            .RootFilterContainer.GetFilters().Single().GetAllParameters().Single();
+        Assert.Multiple(() =>
+        {
+            Assert.That(made.ParameterSQL, Is.EqualTo("DECLARE @projectnumber AS int"));
+            Assert.That(made.Value, Is.EqualTo("7"));
+        });
+    }
+
     [Test]
     public void MarkerLikeTextOutsideSqlSurvivesARoundTrip()
     {

@@ -61,12 +61,9 @@ public class ExecuteCommandAddCohortParameter : CohortScriptCommand
             return;
         }
 
-        if (AnyTableSqlParameter.ProhibitedParameterNames.Contains(name, StringComparer.OrdinalIgnoreCase))
-        {
-            Refuse(CohortScriptRefusal.ReservedParameterName,
-                $"RDMP reserves the parameter name {name} for its own use. Choose another name, and change the SQL that uses it.");
-            return;
-        }
+        // a name on RDMP's reserved list (AnyTableSqlParameter.ProhibitedParameterNames, for example @ProjectNumber)
+        // is accepted: RDMP marks such a parameter as a problem in its tree but saves it and builds the cohort
+        // query with it, so real cohorts have them and a rebuild must be able to make them. The check warns.
 
         if (ExistingParameters().Any(p => string.Equals(p.ParameterName, name, StringComparison.OrdinalIgnoreCase)))
             Refuse(CohortScriptRefusal.DuplicateParameter, $"{Describe(owner)} already has a parameter {name}.");

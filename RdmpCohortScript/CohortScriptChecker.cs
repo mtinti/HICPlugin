@@ -143,6 +143,12 @@ internal sealed class CohortScriptChecker
         if (l.Command == "Delete" && HandleIn(l.Arguments[0]) is { } deleted)
             _deletedBy.TryAdd(deleted, line.FileLine);
 
+        // RDMP shows such a parameter as a problem in its tree, but saves it and uses it in the cohort query
+        if (l.Command == "AddCohortParameter" && !l.Arguments[1].IsNull &&
+            AnyTableSqlParameter.ProhibitedParameterNames.Contains(l.Arguments[1].Text, StringComparer.OrdinalIgnoreCase))
+            Warnings.Add(new CohortScriptProblem(line.FileLine, CohortScriptRefusal.ReservedParameterName,
+                $"RDMP reserves the parameter name {l.Arguments[1].Text} for its own queries and marks such a parameter as a problem in its tree. The rebuild adds it as the script says. In a new script, choose another name."));
+
         // the column to order by is kept for the set's graph; the cohort query has no ORDER BY
         if (l.Command == "SetTopX")
             Warnings.Add(new CohortScriptProblem(line.FileLine, CohortScriptRefusal.TopXNotFixed,

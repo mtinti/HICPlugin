@@ -378,15 +378,21 @@ internal class CohortScriptCommandTests : UnitTests
         Assert.That(_cic.GetAllParameters(), Is.Empty, "No parameter should be made.");
     }
 
+    // RDMP marks such a parameter as a problem in its tree, but saves it, so cohorts at work have them
     [Test]
-    public void AddCohortParameterRefusesANameThatRdmpReserves()
+    public void AddCohortParameterAcceptsEveryNameThatRdmpReserves()
     {
-        var reserved = AnyTableSqlParameter.ProhibitedParameterNames.First();
+        foreach (var reserved in AnyTableSqlParameter.ProhibitedParameterNames)
+        {
+            var result = Run("AddCohortParameter", $"CohortIdentificationConfiguration:{_cic.ID}", reserved.ToLowerInvariant(),
+                $"DECLARE {reserved.ToLowerInvariant()} AS int", "1", "null");
 
-        var result = Run("AddCohortParameter", $"CohortIdentificationConfiguration:{_cic.ID}", reserved,
-            $"DECLARE {reserved} AS int", "1", "null");
+            Assert.That(result.Completed, Is.True, $"The line for {reserved} should complete. RDMP said: {result.ImpossibleReason}");
+        }
 
-        AssertRefused(result, CohortScriptRefusal.ReservedParameterName);
+        Assert.That(_cic.GetAllParameters().Select(p => p.ParameterName),
+            Is.EquivalentTo(AnyTableSqlParameter.ProhibitedParameterNames.Select(n => n.ToLowerInvariant())),
+            "Each reserved name should now be a parameter of the cohort, spelled as the line gave it.");
     }
 
     [Test]
