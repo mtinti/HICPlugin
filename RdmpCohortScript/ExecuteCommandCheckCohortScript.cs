@@ -29,7 +29,7 @@ public class ExecuteCommandCheckCohortScript : BasicCommandExecution
     public ExecuteCommandCheckCohortScript(IBasicActivateItems activator,
         [DemandsInitialization("The build.script.yaml to check. In the GUI, leave it out to choose the file.")]
         FileInfo scriptFile,
-        [DemandsInitialization("true when a person or an agent wrote the script rather than exporting it: the check then warns about mandatory filters a line leaves out. Leave out, or false, for an exported script.")]
+        [DemandsInitialization("true when a person or an agent wrote the script rather than exporting it: the check then warns about mandatory filters a line leaves out and about a parameter name RDMP reserves. Leave out, or false, for an exported script.")]
         bool authored = false,
         [DemandsInitialization("true to accept a catalogue, table, project or published filter renamed since the export, with a warning for each, as BuildCohortFromScript does with the same option. Leave out, or false, to report a renamed object as a problem.")]
         bool acceptRenamedObjects = false) : base(activator)

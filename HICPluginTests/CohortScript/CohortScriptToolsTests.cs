@@ -423,17 +423,20 @@ internal class CohortScriptToolsTests : UnitTests
 
     // ---- a reserved parameter name
 
-    [Test]
-    public void AParameterNameRdmpReservesGetsAWarningAndNoProblem()
+    // an exported script's cohort already has the name and the rebuild keeps it, so only a writer can act on it
+    [TestCase(true, TestName = "AParameterNameRdmpReservesGetsAWarningInAnAuthoredScript")]
+    [TestCase(false, TestName = "AParameterNameRdmpReservesGetsNoWarningInAnExportedScript")]
+    public void ReservedParameterNameWarning(bool authored)
     {
         var file = ScriptFile(Script(CreateLine,
             "AddCohortParameter CohortIdentificationConfiguration:$cic1 \"@projectnumber\" \"DECLARE @projectnumber AS int\" \"7\" null"));
 
-        var check = new ExecuteCommandCheckCohortScript(Quiet(), file);
+        var check = new ExecuteCommandCheckCohortScript(Quiet(), file, authored: authored);
         check.Execute();
 
-        Assert.That(check.Warnings.Select(w => w.Reason), Is.EqualTo(new[] { CohortScriptRefusal.ReservedParameterName }),
-            "The check should pass the script and warn about the name.");
+        Assert.That(check.Warnings.Select(w => w.Reason),
+            Is.EqualTo(authored ? new[] { CohortScriptRefusal.ReservedParameterName } : Array.Empty<CohortScriptRefusal>()),
+            "The check should pass the script either way, and warn only the writer of a new script.");
     }
 
     // ---- Top X

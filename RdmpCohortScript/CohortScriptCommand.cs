@@ -148,7 +148,7 @@ public enum CohortScriptRefusal
     /// <summary>The declaration does not declare the parameter name given.</summary>
     DeclarationMismatch,
 
-    /// <summary>A warning of the check: RDMP reserves the parameter name and marks the parameter as a problem.</summary>
+    /// <summary>A warning of the check of an authored script: RDMP reserves the parameter name and marks the parameter as a problem.</summary>
     ReservedParameterName,
 
     /// <summary>The owner already has a parameter of that name.</summary>
