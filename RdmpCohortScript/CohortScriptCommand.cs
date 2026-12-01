@@ -157,9 +157,6 @@ public enum CohortScriptRefusal
     /// <summary>No new name was given.</summary>
     EmptyName,
 
-    /// <summary>The new name already carries RDMP's cic_ prefix.</summary>
-    NameHasPrefix,
-
     /// <summary>Another set of the cohort already has the name.</summary>
     NameTaken,
 
@@ -198,9 +195,6 @@ public enum CohortScriptRefusal
 
     /// <summary>Export: a patient index table uses one catalogue column for two of its outputs.</summary>
     RepeatedSourceColumn,
-
-    /// <summary>Export: a set's name still starts with cic_ after RDMP's prefix is removed.</summary>
-    SetNameLooksPrefixed,
 
     /// <summary>A patient index table cannot itself join a patient index table.</summary>
     JoinFromAPatientIndexTable,

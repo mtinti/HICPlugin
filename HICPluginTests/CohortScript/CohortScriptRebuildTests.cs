@@ -226,6 +226,34 @@ internal class CohortScriptRebuildTests : UnitTests
     }
 
     [Test]
+    public void ACohortClonedInRdmpIsExportedAndRebuiltWithItsSetNames()
+    {
+        var first = new CohortIdentificationConfiguration(Repository, $"First {Guid.NewGuid():N}");
+        first.CreateRootContainerIfNotExists();
+        var set = new Rdmp.Core.Curation.Data.Aggregation.AggregateConfiguration(Repository, _catalogue, "Seen in the last year") { CountSQL = null };
+        set.SaveToDatabase();
+        _ = new Rdmp.Core.Curation.Data.Aggregation.AggregateDimension(Repository, _identifier, set);
+        first.EnsureNamingConvention(set);
+        first.RootCohortAggregateContainer.AddChild(set, 0);
+
+        var clone = first.CreateClone(ThrowImmediatelyCheckNotifier.Quiet, Repository);
+        var cloned = clone.RootCohortAggregateContainer.GetAggregateConfigurations().Single();
+        Assert.That(cloned.Name, Is.EqualTo($"cic_{clone.ID}_cic_{first.ID}_Seen in the last year"),
+            "RDMP's clone should put the new prefix in front of the old one. If RDMP changes this, the test needs another fixture.");
+
+        var rebuilt = RoundTrip(clone);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(rebuilt.RootCohortAggregateContainer.GetAggregateConfigurations().Single().Name,
+                Is.EqualTo($"cic_{rebuilt.ID}_cic_{first.ID}_Seen in the last year"),
+                "The rebuilt set should keep the name after the cohort's own prefix.");
+            Assert.That(RenamesIn(rebuilt), Is.EqualTo(RenamesIn(clone)).And.EqualTo(new[] { $"cic_{first.ID}_Seen in the last year" }),
+                "A second export should write the same name.");
+        });
+    }
+
+    [Test]
     public void MarkerLikeTextOutsideSqlSurvivesARoundTrip()
     {
         var original = new CohortIdentificationConfiguration(Repository, $"Marker text {Guid.NewGuid():N}")
@@ -631,6 +659,10 @@ internal class CohortScriptRebuildTests : UnitTests
         Rebuild(new BuildScriptWriter(original, RepositoryLocator).Document(), name);
         return Repository.GetAllObjectsWhere<CohortIdentificationConfiguration>("Name", name).Single();
     }
+
+    private string[] RenamesIn(CohortIdentificationConfiguration cic) =>
+        CohortScriptReader.Read(new BuildScriptWriter(cic, RepositoryLocator).Document(), new List<CohortScriptProblem>())
+            .Where(l => l.Parsed.Command == "RenameCohortSet").Select(l => l.Parsed.Arguments[1].Text).ToArray();
 
     private static string Script(params string[] lines) =>
         "cohort-script-format: \"1\"\nCommands:\n" + string.Concat(lines.Select(l => $"  - {YamlText.DoubleQuoted(l)}\n"));

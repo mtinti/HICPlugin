@@ -244,11 +244,10 @@ internal sealed class BuildScriptWriter
 
     private void WriteAggregateBody(AggregateConfiguration aggregate, string handle, Catalogue catalogue)
     {
-        // the rename comes straight after the set is made, so only one set at a time holds the default name
+        // the rename comes straight after the set is made, so only one set at a time holds the default name.
+        // Only the first prefix goes: a set of a cloned cohort is called cic_<clone id>_cic_<first cohort id>_<name>,
+        // and the rest is kept as part of the name
         var shortName = Regex.Replace(aggregate.Name ?? "", @"^cic_\d+_", "");
-        if (shortName.StartsWith("cic_", StringComparison.OrdinalIgnoreCase))
-            throw new CohortScriptExportException(CohortScriptRefusal.SetNameLooksPrefixed,
-                $"Set {aggregate.ID} is called \"{aggregate.Name}\", which still starts with cic_ after RDMP's prefix. RenameCohortSet refuses such a name, so the set could not be rebuilt with it. Rename the set.");
         if (shortName != $"People in {catalogue}")
             Add("RenameCohortSet", new[] { $"AggregateConfiguration:{handle}", ScriptLine.QuoteText(shortName) });
 

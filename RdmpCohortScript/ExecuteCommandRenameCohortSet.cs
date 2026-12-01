@@ -2,6 +2,9 @@
 // of a set's columns only when its name starts with cic_. So the command keeps the prefix of the set's own
 // cohort and changes only the rest. A plain Set of Name would need the cohort's id, which a script does not know.
 //
+// The rest may itself start with cic_. RDMP makes such names: a set of a cloned cohort is called
+// cic_<clone id>_cic_<first cohort id>_<name>. The command keeps the name it is given and puts one prefix in front.
+//
 //   rdmp cmd RenameCohortSet AggregateConfiguration:40 "Prescribed near an admission"
 
 using System;
@@ -17,7 +20,7 @@ public class ExecuteCommandRenameCohortSet : CohortScriptCommand
 {
     private readonly AggregateConfiguration _set;
     private readonly CohortIdentificationConfiguration _cic;
-    private readonly string _name;
+    private readonly string _fullName;
 
     public ExecuteCommandRenameCohortSet(IBasicActivateItems activator,
         [DemandsInitialization("The set to rename")]
@@ -26,7 +29,6 @@ public class ExecuteCommandRenameCohortSet : CohortScriptCommand
         string name) : base(activator)
     {
         _set = set;
-        _name = name;
         _cic = set?.GetCohortIdentificationConfigurationIfAny();
 
         if (set == null || _cic == null)
@@ -45,29 +47,23 @@ public class ExecuteCommandRenameCohortSet : CohortScriptCommand
             return;
         }
 
-        if (name.StartsWith("cic_", StringComparison.OrdinalIgnoreCase))
-        {
-            Refuse(CohortScriptRefusal.NameHasPrefix,
-                "Give the name without RDMP's cic_<id>_ prefix. The command adds the prefix of the set's cohort.");
-            return;
-        }
-
         // RDMP adds "(Copy 1)" when any aggregate in the catalogue already has the name, also one that is in no
         // cohort tree; refusing keeps the name the script gives
-        var fullName = $"cic_{_cic.ID}_{name}";
+        _fullName = $"{_cic.GetNamingConventionPrefixForConfigurations()}{name}";
         var taken = activator.RepositoryLocator.CatalogueRepository.GetAllObjects<AggregateConfiguration>()
-            .FirstOrDefault(a => a.ID != set.ID && a.Name == fullName);
+            .FirstOrDefault(a => a.ID != set.ID && a.Name == _fullName);
         if (taken != null)
             Refuse(CohortScriptRefusal.NameTaken,
-                $"Aggregate {taken.ID} is already called \"{fullName}\", and RDMP needs the name to be unique. Give set {set.ID} another name, or rename or delete aggregate {taken.ID}.");
+                $"Aggregate {taken.ID} is already called \"{_fullName}\", and RDMP needs the name to be unique. Give set {set.ID} another name, or rename or delete aggregate {taken.ID}.");
     }
 
     public override void Execute()
     {
         base.Execute();
 
-        _set.Name = _name;
-        _cic.EnsureNamingConvention(_set);
+        // written whole: RDMP's EnsureNamingConvention adds no prefix to a name that already starts with this
+        // cohort's own, so a given name of cic_<this cohort's id>_... would lose its first part
+        _set.Name = _fullName;
         _set.SaveToDatabase();
     }
 }

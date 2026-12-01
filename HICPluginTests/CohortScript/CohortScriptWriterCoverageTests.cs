@@ -326,14 +326,18 @@ internal partial class CohortScriptWriterTests
             "The alias is the qualifier before a dot, bare, bracketed or quoted, in any case; a column named ix<id> stays.");
     }
 
+    // RDMP names a set of a cloned cohort cic_<clone id>_cic_<first cohort id>_<name>
     [Test]
-    public void ASetNameThatStillStartsWithThePrefixIsRefused()
+    public void ASetNameWithASecondPrefixKeepsItInTheRenameLine()
     {
         var set = AddSet(_root, null);
         set.Name = $"cic_{_cic.ID}_cic_5_Old name";
         set.SaveToDatabase();
 
-        AssertExportRefused(Writer(), CohortScriptRefusal.SetNameLooksPrefixed);
+        var rename = Parsed().Single(l => l.Command == "RenameCohortSet");
+
+        Assert.That(rename.Arguments[1].Text, Is.EqualTo("cic_5_Old name"),
+            "Only the cohort's own prefix should go; the rest is the set's name.");
     }
 
     // ---- the manifest

@@ -454,14 +454,23 @@ internal class CohortScriptCommandTests : UnitTests
         });
     }
 
-    [Test]
-    public void RenameCohortSetRefusesANameThatAlreadyHasAPrefix()
+    // RDMP names a set of a cloned cohort cic_<clone id>_cic_<first cohort id>_<name>, so a rebuild must be able
+    // to give such a name. The second case is a first cohort whose id happens to be the new cohort's id.
+    [TestCase(false, TestName = "RenameCohortSetKeepsANameThatStartsWithAnotherCohortsPrefix")]
+    [TestCase(true, TestName = "RenameCohortSetKeepsANameThatStartsWithItsOwnCohortsPrefix")]
+    public void RenameCohortSetKeepsANameThatStartsWithAPrefix(bool ownId)
     {
         var set = AddSet();
+        var name = $"cic_{(ownId ? _cic.ID : _cic.ID + 1000)}_Old name";
 
-        var result = Run("RenameCohortSet", $"AggregateConfiguration:{set.ID}", "cic_99_Old name");
+        var result = Run("RenameCohortSet", $"AggregateConfiguration:{set.ID}", name);
 
-        AssertRefused(result, CohortScriptRefusal.NameHasPrefix);
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.Completed, Is.True, $"The line should complete. RDMP said: {result.ImpossibleReason}");
+            Assert.That(Repository.GetObjectByID<AggregateConfiguration>(set.ID).Name, Is.EqualTo($"cic_{_cic.ID}_{name}"),
+                "The command should put one prefix in front of the name it is given.");
+        });
     }
 
     [Test]

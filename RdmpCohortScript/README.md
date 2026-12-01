@@ -151,7 +151,6 @@ The export refuses, with a message and no files, a cohort that uses something th
 - a column name with a space, a quote, a dot or a brace, which cannot be part of a handle, and an extra column of
   a patient index table with a comma in its name, which cannot be listed
 - SQL that already contains the text `{$`, which the script uses for its markers
-- a set whose name still starts with `cic_` after RDMP's prefix is removed
 
 The check and the rebuild refuse a script that breaks a rule of the format, for example a handle used before
 a line makes it, an existing object named with a different name, or SQL that uses a parameter no line declares
