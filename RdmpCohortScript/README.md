@@ -166,6 +166,12 @@ failed export leaves an earlier export as it was. It refuses to replace a file o
 marked read-only, or whose place a folder has taken. A file that replaces an earlier one keeps that file's
 access rights.
 
+This holds for one export at a time into a folder, with nobody saving files in that folder while the export
+runs. An export does not lock its folder. When a second export, or a person, saves a file there in the moment
+between the writing and the putting in place, the export can replace that file, and an export that fails in
+that moment can put an earlier file back over it or remove it. Exporting again into a folder that holds an
+earlier export of the same cohort is fine.
+
 The check and the rebuild refuse a script that breaks a rule of the format, for example a handle used before
 a line makes it, an existing object named with a different name, or SQL that uses a parameter no line declares
 where RDMP gives it. That SQL is a filter's, or a set's HAVING, count column or column SQL. RDMP gives it the
