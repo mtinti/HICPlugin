@@ -55,6 +55,9 @@ public class ExecuteCommandAddCatalogueToCohortSet : CohortScriptCommand
         if (RefuseCatalogueTheCohortCannotUse(catalogue, cic))
             return;
 
+        if (RefuseAFirstNameRdmpCannotStore(catalogue, cic))
+            return;
+
         var identifier = IdentifierColumn.Find(catalogue, identifierColumn, out var refusal, out var columnProblem);
         if (identifier == null)
         {

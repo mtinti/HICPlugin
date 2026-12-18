@@ -479,21 +479,35 @@ internal class CohortScriptCommandTests : UnitTests
         });
     }
 
+    // RDMP does the same when a person types a name that is taken: "(Copy 1)", then "(Copy 2)"
     [Test]
-    public void RenameCohortSetRefusesANameAnotherSetOfTheCohortHas()
+    public void RenameCohortSetAddsCopyToANameAnotherSetOfTheCohortHas()
     {
         var first = AddSet();
         var second = AddSet();
+        var third = AddSet();
         Run("RenameCohortSet", $"AggregateConfiguration:{first.ID}", "Same name");
 
         var result = Run("RenameCohortSet", $"AggregateConfiguration:{second.ID}", "Same name");
+        var again = Run("RenameCohortSet", $"AggregateConfiguration:{third.ID}", "Same name");
 
-        AssertRefused(result, CohortScriptRefusal.NameTaken);
-        Assert.That(result.ImpossibleReason, Does.Contain($"Aggregate {first.ID}"), "The message should name the set that has the name.");
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.Completed && again.Completed, Is.True, $"Both lines should complete. RDMP said: {result.ImpossibleReason} {again.ImpossibleReason}");
+            Assert.That(Repository.GetObjectByID<AggregateConfiguration>(first.ID).Name, Is.EqualTo($"cic_{_cic.ID}_Same name"),
+                "The set that had the name first should keep it.");
+            Assert.That(Repository.GetObjectByID<AggregateConfiguration>(second.ID).Name, Is.EqualTo($"cic_{_cic.ID}_Same name (Copy 1)"),
+                "The second set should get the name with (Copy 1) at the end.");
+            Assert.That(Repository.GetObjectByID<AggregateConfiguration>(third.ID).Name, Is.EqualTo($"cic_{_cic.ID}_Same name (Copy 2)"),
+                "The third set should get the next free copy number.");
+            var command = (ExecuteCommandRenameCohortSet)result.Command;
+            Assert.That(command.NameWasTaken, Is.True, "The command should say that the name was taken.");
+            Assert.That(command.NameGiven, Is.EqualTo("Same name (Copy 1)"), "The command should say which name the set got.");
+        });
     }
 
     [Test]
-    public void RenameCohortSetRefusesANameAnAggregateOutsideTheCohortTreeHas()
+    public void RenameCohortSetAddsCopyToANameAnAggregateOutsideTheCohortTreeHas()
     {
         var set = AddSet();
         var loose = new AggregateConfiguration(Repository, _catalogue, $"cic_{_cic.ID}_Requested");
@@ -501,9 +515,136 @@ internal class CohortScriptCommandTests : UnitTests
 
         var result = Run("RenameCohortSet", $"AggregateConfiguration:{set.ID}", "Requested");
 
-        AssertRefused(result, CohortScriptRefusal.NameTaken);
-        Assert.That(Repository.GetObjectByID<AggregateConfiguration>(set.ID).Name, Does.Not.Contain("Copy"),
-            "The set should keep its old name rather than get a copy suffix.");
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.Completed, Is.True, $"The line should complete. RDMP said: {result.ImpossibleReason}");
+            Assert.That(Repository.GetObjectByID<AggregateConfiguration>(set.ID).Name, Is.EqualTo($"cic_{_cic.ID}_Requested (Copy 1)"),
+                "The set should get the name with (Copy 1) at the end, because RDMP also counts an aggregate that is in no cohort tree.");
+        });
+    }
+
+    // RDMP stores a set's name in a column of 500 characters, and its cic_<id>_ prefix counts
+    [TestCase(0, TestName = "RenameCohortSetAcceptsANameThatJustFitsRdmpsLimit")]
+    [TestCase(1, TestName = "RenameCohortSetRefusesANameOneCharacterOverRdmpsLimit")]
+    public void RenameCohortSetNameLength(int over)
+    {
+        var set = AddSet();
+        var before = set.Name;
+        var name = new string('n', 500 - $"cic_{_cic.ID}_".Length + over);
+
+        var result = Run("RenameCohortSet", $"AggregateConfiguration:{set.ID}", name);
+
+        if (over == 0)
+        {
+            Assert.That(result.Completed, Is.True, $"A name of 500 characters with its prefix should be accepted. RDMP said: {result.ImpossibleReason}");
+            Assert.That(Repository.GetObjectByID<AggregateConfiguration>(set.ID).Name, Is.EqualTo($"cic_{_cic.ID}_{name}"));
+            return;
+        }
+
+        AssertRefused(result, CohortScriptRefusal.SetNameTooLong);
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.ImpossibleReason, Does.Contain("501 characters").And.Contain("at least 1 character(s) shorter"),
+                "The message should give the length and say by how much to shorten the name.");
+            Assert.That(Repository.GetObjectByID<AggregateConfiguration>(set.ID).Name, Is.EqualTo(before), "The set should keep its name.");
+        });
+    }
+
+    [Test]
+    public void RenameCohortSetRefusesATakenNameThatIsTooLongForACopyNumberAndAcceptsAShorterOne()
+    {
+        var first = AddSet();
+        var second = AddSet();
+        var name = new string('n', 500 - $"cic_{_cic.ID}_".Length);
+        Run("RenameCohortSet", $"AggregateConfiguration:{first.ID}", name);
+
+        var result = Run("RenameCohortSet", $"AggregateConfiguration:{second.ID}", name);
+        var shorter = Run("RenameCohortSet", $"AggregateConfiguration:{second.ID}", name[..^" (Copy 1)".Length]);
+
+        AssertRefused(result, CohortScriptRefusal.SetNameTooLong);
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.ImpossibleReason, Does.Contain("the copy number").And.Contain("at least 9 character(s) shorter"),
+                "The message should say that the copy number made the name too long, and by how much.");
+            Assert.That(shorter.Completed, Is.True, $"The message's remedy, a name 9 characters shorter, should work. RDMP said: {shorter.ImpossibleReason}");
+        });
+    }
+
+    // RDMP saves a new set as "People in <catalogue>", with a copy number when that name is taken. SQL Server stops a
+    // save of more than 500 characters after RDMP has made part of the set, so the commands refuse first.
+    [TestCase("AddCatalogueToCohortSet")]
+    [TestCase("AddPatientIndexTable")]
+    public void ASetCommandRefusesAFirstNameRdmpCannotStoreAndMakesNothing(string command)
+    {
+        // the first set of the catalogue gets exactly 500 characters, so the second, with a copy number, cannot fit
+        _catalogue.Name = new string('c', 500 - $"cic_{_cic.ID}_People in ".Length);
+        _catalogue.SaveToDatabase();
+        string[] Line() => command == "AddCatalogueToCohortSet"
+            ? new[] { command, $"CohortAggregateContainer:{_root.ID}", $"Catalogue:{_catalogue.ID}", _catalogue.Name, "null", "false" }
+            : new[] { command, $"CohortIdentificationConfiguration:{_cic.ID}", $"Catalogue:{_catalogue.ID}", _catalogue.Name, "null", "null", "false" };
+
+        var first = Run(Line());
+        var before = Repository.GetAllObjects<AggregateConfiguration>().Length;
+        var second = Run(Line());
+
+        Assert.That(first.Completed, Is.True, $"A first name of exactly 500 characters should be accepted. RDMP said: {first.ImpossibleReason}");
+        AssertRefused(second, CohortScriptRefusal.SetNameTooLong);
+        Assert.Multiple(() =>
+        {
+            Assert.That(second.ImpossibleReason, Does.Contain("with a copy number").And.Contain("509 characters")
+                .And.Contain("Give the set that has the name without a copy number another name first"));
+            Assert.That(Repository.GetAllObjects<AggregateConfiguration>(), Has.Length.EqualTo(before), "A refused line should make nothing.");
+        });
+
+        // the message's remedy
+        var holder = Repository.GetAllObjects<AggregateConfiguration>().Single(a => a.Name == $"cic_{_cic.ID}_People in {_catalogue.Name}");
+        Run("RenameCohortSet", $"AggregateConfiguration:{holder.ID}", "Renamed first");
+        var third = Run(Line());
+        Assert.That(third.Completed, Is.True, $"After the first set has another name, the line should work. RDMP said: {third.ImpossibleReason}");
+    }
+
+    // The names and numbers of the reasons in package 0.1.3. Code built against a package holds the numbers, so a
+    // reason is never removed or moved, and a new reason goes at the end.
+    [Test]
+    public void EveryReasonCodeKeepsItsNumber()
+    {
+        var names = (
+            "MissingArgument NameMismatch ReadOnly InternalDataset ProjectNotLinked RdmpRefused ApiCatalogue " +
+            "NoIdentifierColumn AmbiguousIdentifierColumn UnknownIdentifierColumn UnknownColumn DuplicateColumn " +
+            "IdentifierAsExtraColumn NotInACohort DifferentCohorts JoinsItself AlreadyJoinsATable AlreadyForcedJoin " +
+            "AlreadyLinked NotAParameterOwner BadParameterName DeclarationMismatch ReservedParameterName " +
+            "DuplicateParameter EmptyName NameTaken BadRowCount OrderByOtherSet NoRootContainer ExtraColumnsOnSet " +
+            "CommaInColumnName ColumnNameNotUsableInHandle PivotOnSet DateAxisOnSet DimensionWithoutColumn " +
+            "MarkerTextInSql TooManyIdentifierColumns RepeatedSourceColumn JoinFromAPatientIndexTable NotStrictYaml " +
+            "NotFormat1 UnparseableLine CreateLineNotFirst CohortNameTaken UnknownCommand WrongArgumentCount " +
+            "WrongHandleCount BadHandle HandleCreatedTwice HandleUsedBeforeCreated IdInsteadOfHandle BadReference " +
+            "MissingName ReferenceNotFound PropertyNotAllowed WrongArgumentKind NotALine ProjectNotLinkedInScript " +
+            "ParameterNotDeclared MandatoryFiltersLeftOut TopFilterContainerExists TopXNotFixed BadExportList " +
+            "FolderHoldsAnotherExport HandleUsedAfterDelete MarkerForTableNotJoined ForcedJoinWithoutJoin " +
+            "ParameterDeclaredTwice LineRefused LineFailed LineHadNoEffect").Split(' ');
+
+        Assert.Multiple(() =>
+        {
+            for (var i = 0; i < names.Length; i++)
+                Assert.That(Enum.TryParse<CohortScriptRefusal>(names[i], out var reason) ? (int)reason : -1, Is.EqualTo(i),
+                    $"The reason {names[i]} should still exist, with the number {i}.");
+        });
+    }
+
+    [Test]
+    public void RenameCohortSetKeepsANameTheSetItselfAlreadyHas()
+    {
+        var set = AddSet();
+        Run("RenameCohortSet", $"AggregateConfiguration:{set.ID}", "Kept");
+
+        var result = Run("RenameCohortSet", $"AggregateConfiguration:{set.ID}", "Kept");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(Repository.GetObjectByID<AggregateConfiguration>(set.ID).Name, Is.EqualTo($"cic_{_cic.ID}_Kept"),
+                "A set's own name is not taken, so it should get no copy number.");
+            Assert.That(((ExecuteCommandRenameCohortSet)result.Command).NameWasTaken, Is.False);
+        });
     }
 
     // ---- SetTopX

@@ -390,6 +390,113 @@ public class CohortScriptPatientTests : DatabaseTests
         AssertRebuildReturnsSamePatients(db, cic, new[] { P(1) });
     }
 
+    // A set that the build did not make can have a name that starts with the new cohort's prefix, cic_<id>_. The
+    // clean-up after a failed build removes what the build made, and must leave that set alone.
+    [TestCase("AddCatalogueToCohortSet", TestName = "OnSqlServerAFailedSetLineLeavesAnOlderSetThatOnlySharesTheNewCohortsPrefix")]
+    [TestCase("AddPatientIndexTable", TestName = "OnSqlServerAFailedPatientIndexTableLineLeavesAnOlderSetThatOnlySharesTheNewCohortsPrefix")]
+    [TestCase("SetTopX", TestName = "OnSqlServerAFailedLaterLineLeavesAnOlderSetThatOnlySharesTheNewCohortsPrefix")]
+    public void OnSqlServerAFailedBuildLeavesAnOlderSetThatOnlySharesTheNewCohortsPrefix(string failingLine)
+    {
+        var db = GetCleanedServer(DatabaseType.MicrosoftSQLServer);
+        var catalogue = Import(db, Table("cs_cleanup", new[] { "chi" }, Rows(1, 2, i => new object[] { P(i) })));
+        var chi = catalogue.GetAllExtractionInformation(ExtractionCategory.Any).Single();
+
+        // SQL Server gives each cohort the id after the last one it gave, also when that cohort is deleted
+        var probe = new CohortIdentificationConfiguration(CatalogueRepository, $"Id probe {Guid.NewGuid():N}");
+        var cohortId = probe.ID + 1;
+        probe.DeleteInDatabase();
+
+        var failsOnItsFirstName = failingLine != "SetTopX";
+        if (failsOnItsFirstName)
+        {
+            // "People in <catalogue>" fits, but the older set has that name, and the copy number does not fit
+            catalogue.Name = new string('c', 500 - $"cic_{cohortId}_People in  (Copy 1)".Length + 1);
+            catalogue.SaveToDatabase();
+        }
+
+        var older = new AggregateConfiguration(CatalogueRepository, catalogue,
+            failsOnItsFirstName ? $"cic_{cohortId}_People in {catalogue.Name}" : $"cic_{cohortId}_Independent");
+        var column = new AggregateDimension(CatalogueRepository, chi, older);
+
+        (int[] Cohorts, int[] Containers, int[] Sets, int[] Columns, int[] Tables) Ids() => (
+            CatalogueRepository.GetAllObjects<CohortIdentificationConfiguration>().Select(o => o.ID).OrderBy(i => i).ToArray(),
+            CatalogueRepository.GetAllObjects<CohortAggregateContainer>().Select(o => o.ID).OrderBy(i => i).ToArray(),
+            CatalogueRepository.GetAllObjects<AggregateConfiguration>().Select(o => o.ID).OrderBy(i => i).ToArray(),
+            CatalogueRepository.GetAllObjects<AggregateDimension>().Select(o => o.ID).OrderBy(i => i).ToArray(),
+            CatalogueRepository.GetAllObjects<JoinableCohortAggregateConfiguration>().Select(o => o.ID).OrderBy(i => i).ToArray());
+        var before = Ids();
+
+        var create = "CreateNewCohortIdentificationConfiguration \"Cleanup check\" => $cic1 $c1 $c2 $c3";
+        var set = $"AddCatalogueToCohortSet CohortAggregateContainer:$c2 Catalogue:{catalogue.ID} \"{catalogue.Name}\" \"chi\" false => $a1 $a1.chi";
+        var lines = failingLine switch
+        {
+            "AddCatalogueToCohortSet" => new[] { create, set },
+            "AddPatientIndexTable" => new[]
+            {
+                create,
+                $"AddPatientIndexTable CohortIdentificationConfiguration:$cic1 Catalogue:{catalogue.ID} \"{catalogue.Name}\" \"chi\" null false => $a1 $j1 $a1.chi"
+            },
+            _ => new[] { create, set, "SetTopX AggregateConfiguration:$a1 0 null Descending" }
+        };
+        var script = new FileInfo(Path.Join(Path.GetTempPath(), $"rdmp-cohortscript-{Guid.NewGuid()}.yaml"));
+        File.WriteAllText(script.FullName, "cohort-script-format: \"1\"\nCommands:\n" + string.Concat(lines.Select(l => $"  - {YamlText.DoubleQuoted(l)}\n")));
+        try
+        {
+            var activator = new ConsoleInputManager(RepositoryLocator, ThrowImmediatelyCheckNotifier.Quiet) { DisallowInput = true };
+            var failure = Assert.Throws<CohortScriptRebuildException>(() =>
+                new ExecuteCommandBuildCohortFromScript(activator, script, $"Cleanup check {Guid.NewGuid():N}").Execute());
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(failure.Cleanup?.Cohort?.ID, Is.EqualTo(cohortId),
+                    "The fixture should give the older set the prefix of the cohort the build made.");
+                Assert.That(failure.CommandRefusal, Is.EqualTo(failsOnItsFirstName ? CohortScriptRefusal.SetNameTooLong : CohortScriptRefusal.BadRowCount));
+                Assert.That(CatalogueRepository.GetAllObjectsInIDList<AggregateConfiguration>(new[] { older.ID }).Select(a => a.Name),
+                    Is.EqualTo(new[] { older.Name }), "The older set should still be there, with its name.");
+                Assert.That(CatalogueRepository.GetAllObjectsWhere<AggregateDimension>("AggregateConfiguration_ID", older.ID).Select(d => d.ID),
+                    Is.EqualTo(new[] { column.ID }), "The older set should still have its column.");
+                Assert.That(Ids(), Is.EqualTo(before), "Nothing of the failed build should be left, and nothing else should be gone.");
+                Assert.That(failure.Cleanup?.Incomplete, Is.False);
+            });
+        }
+        finally
+        {
+            script.Delete();
+        }
+    }
+
+    // RDMP lets a person give two sets one name. The script gives the second "(Copy 1)", and the name of a set does
+    // not change which patients it returns.
+    [Test]
+    public void ACohortWithTwoSetsOfOneNameReturnsTheSamePatientsAfterARebuild()
+    {
+        var db = GetCleanedServer(DatabaseType.MicrosoftSQLServer);
+
+        var admissions = Table("cs_admissions", new[] { "chi", "code" }, Rows(1, 8, i => new object[] { P(i), "E11" }));
+        var prescribing = Table("cs_prescribing", new[] { "chi", "drug" },
+            new[] { 2, 4, 6, 8, 10 }.Select(i => new object[] { P(i), "Diazepam" }));
+
+        var cic = new CohortIdentificationConfiguration(CatalogueRepository, "Patient check, one name twice");
+        cic.CreateRootContainerIfNotExists();
+        var root = cic.RootCohortAggregateContainer;
+        root.Operation = SetOperation.INTERSECT;
+        root.SaveToDatabase();
+
+        var first = AddSet(cic, root, Import(db, admissions), 0);
+        var second = AddSet(cic, root, Import(db, prescribing), 1);
+        second.Name = first.Name;
+        second.SaveToDatabase();
+
+        // admitted (1-8) and on diazepam (2,4,6,8,10)
+        AssertRebuildReturnsSamePatients(db, cic, new[] { P(2), P(4), P(6), P(8) });
+
+        var rebuilt = CatalogueRepository.GetAllObjectsWhere<CohortIdentificationConfiguration>("Name", $"{cic.Name} (rebuilt)").Single();
+        var shortName = first.Name[$"cic_{cic.ID}_".Length..];
+        Assert.That(rebuilt.RootCohortAggregateContainer.GetAllAggregateConfigurationsRecursively().Select(s => s.Name),
+            Is.EquivalentTo(new[] { $"cic_{rebuilt.ID}_{shortName}", $"cic_{rebuilt.ID}_{shortName} (Copy 1)" }),
+            "The rebuilt cohort should have the first name once and the copy name once.");
+    }
+
     private void AssertRebuildReturnsSamePatients(DiscoveredDatabase db, CohortIdentificationConfiguration original,
         string[] expected, Action betweenExportAndRebuild = null)
     {

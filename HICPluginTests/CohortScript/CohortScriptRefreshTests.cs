@@ -244,7 +244,7 @@ internal class CohortScriptRefreshTests : UnitTests
         Assert.Multiple(() =>
         {
             Assert.That(e.Message, Does.StartWith("Line 6 of the build script"), "The failing line should stay the main error.");
-            Assert.That(e.Cleanup.Leftovers, Has.Exactly(1).Contains($"AggregateConfiguration {set.ID}"), "The leftovers should name the set.");
+            Assert.That(e.Cleanup.Leftovers, Has.Exactly(1).Contains($"set {set.ID} "), "The leftovers should name the set, in plain words.");
             Assert.That(e.Message, Does.Contain("Delete them by hand"), "The message should say what to do about the leftovers.");
             Assert.That(activator.Published, Is.EqualTo(new[] { Describe(e.Cleanup.Cohort) }), "The build should refresh RDMP once, with the removed cohort.");
             Assert.That(activator.CoreChildProvider.AllAggregateConfigurations.Select(a => a.ID), Has.Member(set.ID),
@@ -339,7 +339,7 @@ internal class CohortScriptRefreshTests : UnitTests
 
         Assert.Multiple(() =>
         {
-            Assert.That(result.Unverified, Has.Exactly(1).Contains($"UncheckableContainer {uncheckable.ID}"),
+            Assert.That(result.Unverified, Has.Exactly(1).Contains($"container {uncheckable.ID} "),
                 "The object whose check failed should be named as not checked.");
             Assert.That(result.Incomplete, Is.True, "A clean-up that could not check everything is not complete.");
             Assert.That(result.Sentence, Does.Contain("could not check"), "The message should not claim the clean-up was complete.");

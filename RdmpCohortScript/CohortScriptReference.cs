@@ -194,7 +194,7 @@ internal static class CohortScriptReference
         ["AddChildFilterContainer"] = "Adds a filter container inside a filter container.",
         ["AddCohortFilter"] = "Adds a filter to a filter container, with exactly the name and SQL given.",
         ["SetFilterSource"] = "Records which published filter a filter was copied from.",
-        ["RenameCohortSet"] = "Renames a set. RDMP keeps its cic_<id>_ prefix in front of the name.",
+        ["RenameCohortSet"] = "Renames a set. RDMP keeps its cic_<id>_ prefix in front of the name. Give each set of a cohort its own name: a set whose name another set already has gets that name with (Copy 1) at the end.",
         ["SetTopX"] = "Keeps only the first rows of a set.",
         ["Set"] = "Sets a plain value: an operation, an order, or true or false. RDMP's own command.",
         ["SetText"] = "Sets a text property to exactly the text given.",

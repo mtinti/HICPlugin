@@ -68,6 +68,9 @@ public class ExecuteCommandAddPatientIndexTable : CohortScriptCommand
         if (RefuseCatalogueTheCohortCannotUse(catalogue, cic))
             return;
 
+        if (RefuseAFirstNameRdmpCannotStore(catalogue, cic))
+            return;
+
         _identifier = IdentifierColumn.Find(catalogue, identifierColumn, out var refusal, out var columnProblem);
         if (_identifier == null)
         {

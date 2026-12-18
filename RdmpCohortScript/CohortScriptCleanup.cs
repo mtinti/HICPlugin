@@ -1,9 +1,12 @@
 // Removes a partly built cohort after a rebuild fails or is cancelled. RDMP's own deletes do not do this in one
 // step: deleting a cohort deletes its container tree but leaves its sets, and a patient index table cannot be
 // deleted while a set joins it. The clean-up therefore collects what belongs to the new cohort, and only that,
-// because other people may be working on the same platform: its tree, its patient index tables, every set with
-// its cic_<id>_ prefix, and everything hanging off those. It deletes them children first and reports what it
+// because other people may be working on the same platform: its tree, its patient index tables, every set the
+// run itself saved, and everything hanging off those. It deletes them children first and reports what it
 // removed, anything it could not remove, and anything it could not check.
+//
+// It never finds a set by its name. A set that the run did not make can have a name that starts with the new
+// cohort's cic_<id>_ prefix, and the clean-up must leave it alone.
 
 using System;
 using System.Collections.Generic;
@@ -72,16 +75,18 @@ internal sealed class CohortScriptCleanup
         if (cic != null)
             try
             {
-                RemoveCohort(cic);
+                RemoveCohort(cic, madeByTheRun);
             }
             catch (Exception e)
             {
                 _unverified[$"cohort {cic.ID}"] = $"the parts of cohort {cic.ID} ({e.Message})";
             }
 
-        // what the run saved and the cohort's clean-up did not reach, newest first
+        // what the run saved and the cohort's clean-up did not reach, newest first. Only the kinds of object a build
+        // script makes: anything else in the record was saved for another purpose, and is not the build's to delete.
         foreach (var leftover in madeByTheRun.Reverse())
-            if (leftover is IDeleteable deleteable and IRevertable revertable && StillThere(revertable, Describe(leftover)) != false)
+            if (KindsABuildMakes.Any(kind => kind.IsInstanceOfType(leftover)) && leftover is IDeleteable deleteable and IRevertable revertable &&
+                StillThere(revertable, Describe(leftover)) != false)
                 Delete(deleteable, Describe(leftover));
 
         // the final check decides what is left. An object whose delete worked first time is not read again.
@@ -110,7 +115,31 @@ internal sealed class CohortScriptCleanup
         };
     }
 
-    private static string Describe(IMapsDirectlyToDatabaseTable o) => $"{o.GetType().Name} {o.ID}";
+    private static readonly Type[] KindsABuildMakes =
+    {
+        typeof(CohortIdentificationConfiguration), typeof(CohortAggregateContainer), typeof(AggregateConfiguration),
+        typeof(AggregateDimension), typeof(AggregateTopX), typeof(AggregateFilterContainer), typeof(AggregateFilter),
+        typeof(AggregateFilterParameter), typeof(AnyTableSqlParameter), typeof(JoinableCohortAggregateConfiguration),
+        typeof(JoinableCohortAggregateConfigurationUse), typeof(ProjectCohortIdentificationConfigurationAssociation)
+    };
+
+    // the words the first pass uses, so a leftover reads the same whichever pass met it
+    private static string Describe(IMapsDirectlyToDatabaseTable o) => o switch
+    {
+        CohortIdentificationConfiguration => $"cohort {o.ID}",
+        CohortAggregateContainer => $"container {o.ID}",
+        AggregateConfiguration => $"set {o.ID}",
+        AggregateDimension => $"column {o.ID}",
+        AggregateTopX => $"Top X {o.ID}",
+        AggregateFilterContainer => $"filter container {o.ID}",
+        AggregateFilter => $"filter {o.ID}",
+        JoinableCohortAggregateConfiguration => $"patient index table {o.ID}",
+        JoinableCohortAggregateConfigurationUse => $"join use {o.ID}",
+        ProjectCohortIdentificationConfigurationAssociation link => $"link to project {link.Project_ID}",
+        AggregateFilterParameter parameter => $"parameter {parameter.ParameterName} of filter {parameter.AggregateFilter_ID}",
+        AnyTableSqlParameter parameter => $"parameter {parameter.ParameterName}",
+        _ => $"{o.GetType().Name} {o.ID}"
+    };
 
     // true when it exists, false when it is gone, null when the check failed. A failed check is recorded, and a later
     // check that works replaces it.
@@ -145,16 +174,19 @@ internal sealed class CohortScriptCleanup
         }
     }
 
-    private void RemoveCohort(CohortIdentificationConfiguration cic)
+    private void RemoveCohort(CohortIdentificationConfiguration cic, IReadOnlyList<IMapsDirectlyToDatabaseTable> madeByTheRun)
     {
         var repository = _locator.CatalogueRepository;
         var root = cic.RootCohortAggregateContainer;
         var containers = root == null ? new List<CohortAggregateContainer>() : AllContainers(root);
         var joinables = cic.GetAllJoinables();
-        var prefix = $"cic_{cic.ID}_";
+
+        // the sets in the cohort's tree, its patient index tables, and any set the run saved that is in neither,
+        // for example one whose line failed before RDMP put it in a container
+        var unattached = madeByTheRun.OfType<AggregateConfiguration>().Select(a => a.ID).ToArray();
         var sets = containers.SelectMany(c => c.GetAggregateConfigurations())
             .Concat(joinables.Select(j => j.AggregateConfiguration))
-            .Concat(repository.GetAllObjects<AggregateConfiguration>().Where(a => a.Name?.StartsWith(prefix, StringComparison.Ordinal) == true))
+            .Concat(repository.GetAllObjectsInIDList<AggregateConfiguration>(unattached))
             .Where(a => a != null).DistinctBy(a => a.ID).ToArray();
 
         // the links between objects go first, so nothing below is held by another object
@@ -232,7 +264,9 @@ internal sealed class CohortScriptCleanup
         catch (Exception e)
         {
             if (revertable != null)
-                _tried[Key(revertable)] = (revertable, what, e.Message);
+                _tried[Key(revertable)] = _tried.TryGetValue(Key(revertable), out var first) && first.Error != null
+                    ? first
+                    : (revertable, what, e.Message);
             else
                 _failedOther.Add($"{what} ({e.Message})");
         }

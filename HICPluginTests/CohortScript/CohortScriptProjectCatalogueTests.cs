@@ -104,6 +104,56 @@ public class CohortScriptProjectCatalogueTests : DatabaseTests
         Assert.That(refusal, Is.EqualTo(CohortScriptRefusal.InternalDataset), "A cohort should not use an internal dataset.");
     }
 
+    // The memory repository keeps a name of any length, so the limit is tried where it is real.
+    [Test]
+    public void ASetNameOfExactlyRdmpsLimitIsStoredWholeAndOneCharacterMoreIsRefused()
+    {
+        _ = new ProjectCohortIdentificationConfigurationAssociation(DataExportRepository, _ownProject, _cic);
+        var added = CommandLine.RunCommand(_activator, Line("AddCatalogueToCohortSet"));
+        Assert.That(added.Completed, Is.True, $"Setting up a set should work. RDMP said: {added.ImpossibleReason}");
+        var set = ((ExecuteCommandAddCatalogueToCohortSet)added.Command).CreatedSet;
+        var prefix = $"cic_{_cic.ID}_";
+        var fits = new string('n', 500 - prefix.Length);
+
+        var tooLong = CommandLine.RunCommand(_activator, "RenameCohortSet", $"AggregateConfiguration:{set.ID}", fits + "n");
+        var result = CommandLine.RunCommand(_activator, "RenameCohortSet", $"AggregateConfiguration:{set.ID}", fits);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That((tooLong.Command as CohortScriptCommand)?.Refusal, Is.EqualTo(CohortScriptRefusal.SetNameTooLong),
+                "A name of 501 characters with its prefix should be refused.");
+            Assert.That(result.Completed, Is.True, $"A name of 500 characters with its prefix should be accepted. RDMP said: {result.ImpossibleReason}");
+            Assert.That(CatalogueRepository.GetObjectByID<Rdmp.Core.Curation.Data.Aggregation.AggregateConfiguration>(set.ID).Name,
+                Is.EqualTo(prefix + fits), "SQL Server should store the whole name.");
+        });
+    }
+
+    // SQL Server stops RDMP's save of a longer first name with an error, after RDMP has inserted the set. The
+    // command refuses before RDMP starts.
+    [TestCase("AddCatalogueToCohortSet")]
+    [TestCase("AddPatientIndexTable")]
+    public void AFirstSetNameOfExactlyRdmpsLimitIsStoredAndASecondSetOfTheCatalogueIsRefusedWithNothingMade(string command)
+    {
+        _ = new ProjectCohortIdentificationConfigurationAssociation(DataExportRepository, _ownProject, _cic);
+        _catalogue.Name = new string('c', 500 - $"cic_{_cic.ID}_People in ".Length);
+        _catalogue.SaveToDatabase();
+
+        var first = CommandLine.RunCommand(_activator, Line(command));
+        var before = CatalogueRepository.GetAllObjects<Rdmp.Core.Curation.Data.Aggregation.AggregateConfiguration>().Length;
+        var second = CommandLine.RunCommand(_activator, Line(command));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(first.Completed, Is.True, $"A first name of exactly 500 characters should be stored. RDMP said: {first.ImpossibleReason}");
+            Assert.That(CatalogueRepository.GetAllObjects<Rdmp.Core.Curation.Data.Aggregation.AggregateConfiguration>().Select(a => a.Name),
+                Has.Member($"cic_{_cic.ID}_People in {_catalogue.Name}"), "SQL Server should store the whole first name.");
+            Assert.That((second.Command as CohortScriptCommand)?.Refusal, Is.EqualTo(CohortScriptRefusal.SetNameTooLong),
+                $"A second set of the catalogue would start with a copy number and 509 characters. RDMP said: {second.ImpossibleReason}");
+            Assert.That(CatalogueRepository.GetAllObjects<Rdmp.Core.Curation.Data.Aggregation.AggregateConfiguration>(), Has.Length.EqualTo(before),
+                "A refused line should leave no part of a set behind.");
+        });
+    }
+
     private CohortScriptRefusal? Refusal(string command)
     {
         var result = CommandLine.RunCommand(_activator, Line(command));

@@ -921,6 +921,267 @@ internal class CohortScriptToolsTests : UnitTests
 
     private ConsoleInputManager Quiet() => new(RepositoryLocator, ThrowImmediatelyCheckNotifier.Quiet) { DisallowInput = true };
 
+    // An export of a list replaces files only when every file of every cohort could be written. A file a person
+    // marked read-only is not replaced at all.
+    [Test]
+    public void AListExportThatMeetsAReadOnlyFileReplacesNothingAndWorksOnceTheMarkIsOff()
+    {
+        var first = PlainCohort();
+        var second = PlainCohort();
+        var list = $"{first.ID} one\n{second.ID} two\n";
+        Export(list);
+        string Read(string folder, string file) => File.ReadAllText(Path.Join(_folder.FullName, folder, file));
+        var before = new[] { Read("one", "build.script.yaml"), Read("one", "catalogue-manifest.yaml"), Read("two", "build.script.yaml"), Read("two", "catalogue-manifest.yaml") };
+
+        // both cohorts change, and the second cohort's manifest is read-only
+        foreach (var cohort in new[] { first, second })
+        {
+            cohort.Description = "Changed after the first export";
+            cohort.SaveToDatabase();
+        }
+
+        var manifest = new FileInfo(Path.Join(_folder.FullName, "two", "catalogue-manifest.yaml")) { IsReadOnly = true };
+        try
+        {
+            var refused = Assert.Throws<CohortScriptExportException>(() => Export(list));
+            var afterTheRefusal = new[] { Read("one", "build.script.yaml"), Read("one", "catalogue-manifest.yaml"), Read("two", "build.script.yaml"), Read("two", "catalogue-manifest.yaml") };
+            var temporaryFiles = _folder.GetFiles("*.tmp", SearchOption.AllDirectories);
+
+            manifest.IsReadOnly = false;
+            Export(list);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(refused.Reason, Is.EqualTo(CohortScriptRefusal.ExportFileCannotBeReplaced));
+                Assert.That(refused.Message, Does.Contain(manifest.FullName).And.Contain("Nothing was written"));
+                Assert.That(afterTheRefusal, Is.EqualTo(before), "A refused export should leave every file of both cohorts as it was.");
+                Assert.That(temporaryFiles, Is.Empty, "A refused export should leave no temporary file.");
+                Assert.That(Read("one", "build.script.yaml"), Does.Contain("Changed after the first export"),
+                    "The message's remedy, taking the read-only mark off, should let the export replace the files.");
+                Assert.That(Read("two", "build.script.yaml"), Does.Contain("Changed after the first export"));
+                Assert.That(_folder.GetFiles("*.tmp", SearchOption.AllDirectories), Is.Empty, "A finished export should leave no temporary file.");
+            });
+        }
+        finally
+        {
+            manifest.Refresh();
+            if (manifest.Exists)
+                manifest.IsReadOnly = false;
+        }
+    }
+
+    // Half a character pair cannot be in a file, and the plugin's reader refuses it even as an escape. SQL Server
+    // gives it back as a replacement character, so only another kind of platform can hold one.
+    [TestCase('\uD83D', TestName = "TheExportRefusesACohortWithTheFirstHalfOfACharacterPairAndWritesNothing")]
+    [TestCase('\uDE00', TestName = "TheExportRefusesACohortWithTheSecondHalfOfACharacterPairAndWritesNothing")]
+    public void TheExportRefusesHalfACharacterPair(char half)
+    {
+        var cohort = PlainCohort();
+        Export($"{cohort.ID} one\n");
+        var scriptPath = Path.Join(_folder.FullName, "one", "build.script.yaml");
+        var before = File.ReadAllText(scriptPath);
+
+        cohort.Description = $"Seen in clinic{half} last year";
+        cohort.SaveToDatabase();
+        var refused = Assert.Throws<CohortScriptProblemsException>(() => Export($"{cohort.ID} one\n"));
+        var afterTheRefusal = File.ReadAllText(scriptPath);
+
+        cohort.Description = "Seen in clinic last year";
+        cohort.SaveToDatabase();
+        Export($"{cohort.ID} one\n");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(refused.Problems.Select(p => p.Reason), Is.EqualTo(new[] { CohortScriptRefusal.TextCannotBeWritten }));
+            Assert.That(refused.Message, Does.Contain("Seen in clinic").And.Contain("Nothing was written"),
+                "The message should show the text before the broken character.");
+            Assert.That(afterTheRefusal, Is.EqualTo(before), "A refused export should leave the earlier script as it was.");
+            Assert.That(File.ReadAllText(scriptPath), Does.Contain("Seen in clinic last year"),
+                "The message's remedy, removing the broken character, should let the export work.");
+        });
+    }
+
+    // The list command writes every cohort under temporary names first. When the second cohort cannot be staged,
+    // the first cohort's new folder and files must not stay.
+    [Test]
+    public void AListExportWhoseSecondCohortCannotBeWrittenLeavesNothingOfTheFirst()
+    {
+        var first = PlainCohort();
+        var second = PlainCohort();
+        Export($"{second.ID} two\n");
+        var manifest = new FileInfo(Path.Join(_folder.FullName, "two", "catalogue-manifest.yaml")) { IsReadOnly = true };
+        try
+        {
+            var third = PlainCohort();
+            Assert.Throws<CohortScriptExportException>(() => Export($"{first.ID} new/deep/one\n{third.ID} new/other\n{second.ID} two\n"));
+
+            Assert.That(Directory.Exists(Path.Join(_folder.FullName, "new")), Is.False,
+                "The folders were made for this export, so a refused export should remove all of them again, also one that two cohorts share.");
+        }
+        finally
+        {
+            manifest.IsReadOnly = false;
+        }
+    }
+
+    // Every file was written under its temporary name, and then one of them cannot be put in place. The files that
+    // were already replaced get their earlier content back.
+    [TestCase(1, TestName = "AnExportThatCannotPutItsManifestInPlacePutsTheEarlierScriptBack")]
+    [TestCase(3, TestName = "AListExportThatCannotPutOneManifestInPlacePutsEveryEarlierFileBack")]
+    public void AFailureWhilePuttingFilesInPlacePutsEarlierFilesBack(int cohorts)
+    {
+        var all = Enumerable.Range(0, cohorts).Select(_ => PlainCohort()).ToArray();
+        var folders = all.Select((_, i) => new DirectoryInfo(Path.Join(_folder.FullName, $"folder{i}"))).ToArray();
+        for (var i = 0; i < cohorts; i++)
+            new CohortExportFiles(all[i], RepositoryLocator).WriteTo(folders[i]);
+        string[] Contents() => folders.SelectMany(f => new[] { "build.script.yaml", "requirement.md" }.Select(n => File.ReadAllText(Path.Join(f.FullName, n)))).ToArray();
+        var before = Contents();
+
+        foreach (var cohort in all)
+        {
+            cohort.Description = "Changed after the first export";
+            cohort.SaveToDatabase();
+        }
+
+        // after every file is written under its temporary name, a folder takes the place of one manifest
+        var staged = all.Select((c, i) => new CohortExportFiles(c, RepositoryLocator).Stage(folders[i])).ToArray();
+        var blocked = Path.Join(folders[cohorts / 2].FullName, "catalogue-manifest.yaml");
+        File.Move(blocked, blocked + ".moved");
+        Directory.CreateDirectory(blocked);
+
+        Assert.Catch<Exception>(() => StagedCohortExport.ReplaceAll(staged));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(Contents(), Is.EqualTo(before), "Every build script should have its earlier content again.");
+            Assert.That(_folder.GetFiles("*.tmp", SearchOption.AllDirectories), Is.Empty, "No temporary file should be left.");
+            for (var i = 0; i < cohorts; i++)
+                if (i != cohorts / 2)
+                    Assert.That(File.ReadAllText(Path.Join(folders[i].FullName, "catalogue-manifest.yaml")), Does.Not.Contain("Changed after"),
+                        "The manifests of the other cohorts should be the earlier ones.");
+        });
+    }
+
+    // A replace that fails can leave the earlier file in three states. "moved aside" is what Windows documents for its
+    // error 1177 (the earlier file was renamed to the kept-aside name, and the new file was not put in its place).
+    [TestCase("untouched", TestName = "AReplaceThatFailsBeforeItStartsLeavesTheEarlierExport")]
+    [TestCase("moved aside", TestName = "AReplaceThatFailsAfterMovingTheEarlierFileAsidePutsItBack")]
+    [TestCase("copied aside", TestName = "AReplaceThatFailsAfterCopyingTheEarlierFileAsideLeavesNoCopy")]
+    public void AReplaceThatFailsLeavesTheEarlierExport(string stateOfTheEarlierFile)
+    {
+        var cohort = PlainCohort();
+        var folder = new DirectoryInfo(Path.Join(_folder.FullName, "one"));
+        new CohortExportFiles(cohort, RepositoryLocator).WriteTo(folder);
+        string[] Contents() => new[] { "build.script.yaml", "catalogue-manifest.yaml" }.Select(n => File.ReadAllText(Path.Join(folder.FullName, n))).ToArray();
+        var before = Contents();
+        cohort.Description = "Changed after the first export";
+        cohort.SaveToDatabase();
+
+        // the script is replaced as usual, and the replace of the manifest fails
+        void Replace(string source, string target, string keptAside)
+        {
+            if (!target.EndsWith("catalogue-manifest.yaml", StringComparison.Ordinal))
+            {
+                File.Replace(source, target, keptAside);
+                return;
+            }
+
+            if (stateOfTheEarlierFile == "moved aside")
+                File.Move(target, keptAside);
+            else if (stateOfTheEarlierFile == "copied aside")
+                File.Copy(target, keptAside);
+            throw new IOException("The test makes this replace fail.");
+        }
+
+        var staged = new CohortExportFiles(cohort, RepositoryLocator).Stage(folder, Replace);
+        var failure = Assert.Throws<IOException>(() => StagedCohortExport.ReplaceAll(new[] { staged }));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(failure.Message, Is.EqualTo("The test makes this replace fail."), "The failure of the replace should be the one reported.");
+            Assert.That(Contents(), Is.EqualTo(before), "The script and the manifest should have their earlier content.");
+            Assert.That(folder.GetFiles().Select(f => f.Name), Is.EquivalentTo(new[] { "build.script.yaml", "catalogue-manifest.yaml", "requirement.md" }),
+                "No temporary or kept-aside file should be left.");
+        });
+    }
+
+    // the command looks at the folder before it asks its question. The files are written later, so the folder is
+    // looked at again then.
+    [Test]
+    public void StagingRefusesAFolderThatHoldsAnotherCohortsExport()
+    {
+        var mine = PlainCohort();
+        var theirs = PlainCohort();
+        var folder = new DirectoryInfo(Path.Join(_folder.FullName, "shared"));
+        new CohortExportFiles(theirs, RepositoryLocator).WriteTo(folder);
+        var before = File.ReadAllText(Path.Join(folder.FullName, "build.script.yaml"));
+
+        var refused = Assert.Throws<CohortScriptExportException>(() => new CohortExportFiles(mine, RepositoryLocator).Stage(folder));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(refused.Reason, Is.EqualTo(CohortScriptRefusal.FolderHoldsAnotherExport));
+            Assert.That(File.ReadAllText(Path.Join(folder.FullName, "build.script.yaml")), Is.EqualTo(before), "The other cohort's script should stay.");
+            Assert.That(folder.GetFiles("*.tmp"), Is.Empty);
+        });
+    }
+
+    [Test]
+    public void TheExportRefusesAFolderInThePlaceOfAFileAndWorksOnceItIsMovedAway()
+    {
+        var cohort = PlainCohort();
+        Export($"{cohort.ID} one\n");
+        var script = Path.Join(_folder.FullName, "one", "build.script.yaml");
+        var before = File.ReadAllText(script);
+        var manifest = Path.Join(_folder.FullName, "one", "catalogue-manifest.yaml");
+        File.Move(manifest, manifest + ".moved");
+        Directory.CreateDirectory(manifest);
+        cohort.Description = "Changed after the first export";
+        cohort.SaveToDatabase();
+
+        var refused = Assert.Throws<CohortScriptExportException>(() => Export($"{cohort.ID} one\n"));
+        var afterTheRefusal = File.ReadAllText(script);
+        Directory.Delete(manifest);
+        Export($"{cohort.ID} one\n");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(refused.Reason, Is.EqualTo(CohortScriptRefusal.ExportFileCannotBeReplaced));
+            Assert.That(refused.Message, Does.Contain("is a folder").And.Contain("Move the folder away"));
+            Assert.That(afterTheRefusal, Is.EqualTo(before), "A refused export should leave the earlier script as it was.");
+            Assert.That(File.ReadAllText(script), Does.Contain("Changed after the first export"),
+                "The message's remedy, moving the folder away, should let the export work.");
+        });
+    }
+
+    // a second export keeps the access rights a person gave the files of the first
+    [Test]
+    public void ASecondExportKeepsTheAccessRightsOfTheFilesItReplaces()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Inconclusive("This test sets Unix access rights. On Windows the export replaces a file with File.Replace, which keeps its rights.");
+            return;
+        }
+
+        var cohort = PlainCohort();
+        Export($"{cohort.ID} one\n");
+        var files = new[] { "build.script.yaml", "catalogue-manifest.yaml" }.Select(n => Path.Join(_folder.FullName, "one", n)).ToArray();
+        const UnixFileMode ownerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        foreach (var file in files)
+            File.SetUnixFileMode(file, ownerOnly);
+
+        cohort.Description = "Changed after the first export";
+        cohort.SaveToDatabase();
+        Export($"{cohort.ID} one\n");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(File.ReadAllText(files[0]), Does.Contain("Changed after the first export"), "The second export should replace the script.");
+            Assert.That(files.Select(File.GetUnixFileMode), Is.All.EqualTo(ownerOnly), "Both files should still be readable by their owner only.");
+        });
+    }
+
     private CohortIdentificationConfiguration PlainCohort()
     {
         var cic = new CohortIdentificationConfiguration(Repository, $"Bulk {Guid.NewGuid():N}");

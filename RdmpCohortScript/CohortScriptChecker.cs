@@ -4,7 +4,8 @@
 // Delete line, joins RDMP allows, and markers only for tables the set joins. Instance
 // checks read the platform: every existing object a line names exists and still has the name the script gives, and
 // the new cohort's name is free. For a script written by a person or an agent rather than exported, the check also
-// warns when a line leaves out a catalogue's mandatory filters, because a new cohort normally needs them.
+// warns when a line leaves out a catalogue's mandatory filters, because a new cohort normally needs them. It warns
+// when a line gives a set a name that another set of the script has, and says which name the build gives instead.
 
 using System;
 using System.Collections.Generic;
@@ -56,12 +57,20 @@ internal sealed class CohortScriptChecker
     // filter or set the SQL belongs to, Set the set (null for a filter, whose set is looked up at the end).
     private readonly List<(int FileLine, string Owner, string Set, string What, string Sql)> _sqlUses = new();
 
+    // the name each set has after the lines read so far
+    private readonly CohortSetNameTracker _setNames;
+
+    // where each container and each set is in the tree: its parent container, and the line that made it
+    private readonly Dictionary<string, string> _parentOf = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (string Container, int FileLine)> _containerOfSet = new(StringComparer.Ordinal);
+
     private readonly bool _acceptRenamed;
     private readonly bool _authored;
 
     /// <summary>
     /// Points worth a look that do not stop a rebuild: renamed objects, when the option to accept them is on, a Top X,
-    /// whose patients are not fixed, and mandatory filters left out of an authored script.
+    /// whose patients are not fixed, a set name that another set has, and mandatory filters left out of an authored
+    /// script.
     /// </summary>
     public List<CohortScriptProblem> Warnings { get; } = new();
 
@@ -69,6 +78,7 @@ internal sealed class CohortScriptChecker
         bool acceptRenamed = false, bool authored = false)
     {
         _locator = locator;
+        _setNames = new CohortSetNameTracker(locator.CatalogueRepository);
         _problems = problems;
         _acceptRenamed = acceptRenamed;
         _authored = authored;
@@ -136,12 +146,26 @@ internal sealed class CohortScriptChecker
             CheckSet(line, l.Command == "Set" ? CohortScriptFormat.WordProperties : CohortScriptFormat.TextProperties);
 
         CheckOutputs(line, definition);
+        CheckSetName(line);
         CheckTopFilterContainer(line);
         CheckJoinUse(line);
         RecordForParameters(line);
 
+        RecordTree(line);
+
         if (l.Command == "Delete" && HandleIn(l.Arguments[0]) is { } deleted)
-            _deletedBy.TryAdd(deleted, line.FileLine);
+        {
+            // RDMP deletes a container and the containers below it, and leaves their sets: still saved, but in no
+            // cohort tree
+            var left = _containerOfSet.FirstOrDefault(kv => IsInOrBelow(kv.Value.Container, deleted));
+            if (left.Key != null)
+                Problem(line.FileLine, CohortScriptRefusal.DeleteLeavesASetBehind,
+                    $"The line deletes container {deleted}, which holds set {left.Key} at this point (made on line {left.Value.FileLine}). RDMP would delete the container and leave the set, outside the cohort. Delete only a container that holds no set, or make the set in another container.");
+
+            // RDMP deletes the containers below it too
+            foreach (var container in _parentOf.Keys.Where(c => IsInOrBelow(c, deleted)).Append(deleted))
+                _deletedBy.TryAdd(container, line.FileLine);
+        }
 
         // RDMP shows such a parameter as a problem in its tree, but saves it and uses it in the cohort query. Only
         // the writer of a new script can act on that, so an exported script gets no warning: its cohort already
@@ -188,6 +212,92 @@ internal sealed class CohortScriptChecker
         }
 
         return earlier;
+    }
+
+    // Follows the name of each set as the build would give it. A set line makes a set called "People in
+    // <catalogue>", and a RenameCohortSet line gives it another name. In both cases a name that another set has gets
+    // "(Copy n)" at its end. Only a rename line warns: its writer chose the name. The names of other cohorts do not
+    // count, because RDMP puts each cohort's own prefix in front. A name that RDMP cannot store is refused on the
+    // line that gives it, with the shortest prefix the new cohort can get.
+    private void CheckSetName(ScriptFileLine line)
+    {
+        var l = line.Parsed;
+        if (l.Command != "RenameCohortSet" || HandleIn(l.Arguments[0]) is not { } set)
+            return;
+
+        // the line itself refuses a missing name
+        if (l.Arguments[1].IsNull)
+        {
+            Problem(line.FileLine, CohortScriptRefusal.EmptyName,
+                $"The line gives set {set} no name. Write the new name in double quotes.");
+            return;
+        }
+
+        if (!l.Arguments[1].Quoted)
+            return;
+
+        var asked = l.Arguments[1].Text;
+        var holder = _setNames.HolderOf(set, asked);
+        var given = _setNames.Give(set, asked, line.FileLine);
+
+        var length = _setNames.LengthInANewCohort(given);
+        if (length > CohortSetNames.MaxLength)
+            Problem(line.FileLine, CohortScriptRefusal.SetNameTooLong,
+                $"The name for set {set} is too long. With RDMP's prefix{(given != asked ? " and the copy number that a taken name gets" : "")}, it has at least {length} characters, and RDMP stores at most {CohortSetNames.MaxLength}. Give a name that is at least {length - CohortSetNames.MaxLength} character(s) shorter.");
+
+        if (holder is { } other)
+            Warnings.Add(new CohortScriptProblem(line.FileLine, CohortScriptRefusal.SetNameRepeated,
+                $"The line gives set {set} the name \"{asked}\", which set {other.Set} already has (line {other.FileLine}). The build calls set {set} \"{given}\" instead, as RDMP does when a name is taken. To choose the name yourself, give the set another name on this line."));
+    }
+
+    // RDMP saves a new set under its first name, "People in <catalogue>" or that with a copy number, before the next
+    // line runs. So a first name that RDMP cannot store stops the build on the set line, whatever a later
+    // RenameCohortSet line says.
+    private void CheckFirstSetName(ScriptFileLine line, Catalogue catalogue)
+    {
+        var set = line.Parsed.Handles[0];
+        var plain = CohortSetNames.FirstName(catalogue);
+        var holder = _setNames.HolderOf(set, plain);
+        var first = _setNames.Give(set, plain, line.FileLine);
+        var length = _setNames.LengthInANewCohort(first);
+        if (length <= CohortSetNames.MaxLength)
+            return;
+
+        var lead = $"RDMP first calls the new set \"People in <catalogue name>\"{(first != plain ? " with a copy number" : "")}, and saves that name before a RenameCohortSet line can change it. For catalogue {catalogue.ID} the name has at least {length} characters with RDMP's prefix, and RDMP stores at most {CohortSetNames.MaxLength}.";
+        Problem(line.FileLine, CohortScriptRefusal.SetNameTooLong,
+            holder is { } other && _setNames.LengthInANewCohort(plain) <= CohortSetNames.MaxLength
+                ? $"{lead} The copy number is there because set {other.Set} has the name without one at this point (line {other.FileLine}). Give set {other.Set} another name before this line."
+                : $"{lead} A cohort can use the catalogue only when the catalogue's name is at least {_setNames.LengthInANewCohort(plain) - CohortSetNames.MaxLength} character(s) shorter.");
+    }
+
+    private void RecordTree(ScriptFileLine line)
+    {
+        var l = line.Parsed;
+        switch (l.Command)
+        {
+            case "CreateNewCohortIdentificationConfiguration" when l.Handles.Count == 4:
+                _parentOf[l.Handles[2]] = l.Handles[1];
+                _parentOf[l.Handles[3]] = l.Handles[1];
+                break;
+            case "AddCohortSubContainer" when l.Handles.Count == 1 && HandleIn(l.Arguments[0]) is { } parent:
+                _parentOf[l.Handles[0]] = parent;
+                break;
+            case "AddCatalogueToCohortSet" when l.Handles.Count > 0 && HandleIn(l.Arguments[0]) is { } container:
+                _containerOfSet[l.Handles[0]] = (container, line.FileLine);
+                break;
+        }
+    }
+
+    private bool IsInOrBelow(string container, string ancestor)
+    {
+        for (var steps = 0; container != null && steps <= _parentOf.Count; steps++)
+        {
+            if (container == ancestor)
+                return true;
+            container = _parentOf.GetValueOrDefault(container);
+        }
+
+        return false;
     }
 
     // the argument that says whether a set line copies the catalogue's mandatory filters, or null for other lines
@@ -504,6 +614,9 @@ internal sealed class CohortScriptChecker
             Problem(line.FileLine, refusal, columnProblem);
         else if (line.Parsed.Handles.Count > 0)
             ColumnTables(line.Parsed.Handles[0]).Add(identifier.ColumnInfo.TableInfo_ID);
+
+        if (line.Parsed.Handles.Count > 0)
+            CheckFirstSetName(line, catalogue);
 
         if (line.Parsed.Command == "AddPatientIndexTable" && !line.Parsed.Arguments[4].IsNull)
         {

@@ -1,6 +1,7 @@
 // Base of the plugin's script commands. A command that refuses to run says why twice: in a message for people,
 // and in Refusal, a reason code that code and tests use, so nothing has to parse a message.
 
+using System;
 using System.Linq;
 using Rdmp.Core.CommandExecution;
 using Rdmp.Core.Curation.Data;
@@ -47,6 +48,32 @@ public abstract class CohortScriptCommand : BasicCommandExecution
     /// was loaded from. A catalogue loaded from a database catalogue repository has no data export repository, so
     /// RDMP's check passes silently. This check asks the platform's data export repository instead.
     /// </remarks>
+    /// <summary>
+    /// Refuses when RDMP could not store the first name of a new set of the catalogue. RDMP calls the set
+    /// "People in &lt;catalogue&gt;", with its prefix and a copy number when the name is taken, and saves that
+    /// name at once. SQL Server stops such a save with an error, after RDMP has made part of the set.
+    /// </summary>
+    protected bool RefuseAFirstNameRdmpCannotStore(Catalogue catalogue, CohortIdentificationConfiguration cic)
+    {
+        if (cic == null)
+            return false;
+
+        var prefix = cic.GetNamingConventionPrefixForConfigurations();
+        var taken = BasicActivator.RepositoryLocator.CatalogueRepository.GetAllObjects<Rdmp.Core.Curation.Data.Aggregation.AggregateConfiguration>()
+            .Select(a => a.Name).ToHashSet(StringComparer.Ordinal);
+        var plain = CohortSetNames.FirstName(catalogue);
+        var first = CohortSetNames.Free(plain, n => taken.Contains($"{prefix}{n}"));
+        var length = prefix.Length + first.Length;
+        if (length <= CohortSetNames.MaxLength)
+            return false;
+
+        var lead = $"RDMP calls a new set \"People in <catalogue name>\"{(first != plain ? " with a copy number, because another set has that name" : "")}. For catalogue {catalogue.ID} in cohort {cic.ID} the name has {length} characters with RDMP's prefix {prefix}, and RDMP stores at most {CohortSetNames.MaxLength}.";
+        Refuse(CohortScriptRefusal.SetNameTooLong, first != plain && prefix.Length + plain.Length <= CohortSetNames.MaxLength
+            ? $"{lead} Give the set that has the name without a copy number another name first."
+            : $"{lead} The cohort can use the catalogue only when the catalogue's name is at least {prefix.Length + plain.Length - CohortSetNames.MaxLength} character(s) shorter.");
+        return true;
+    }
+
     protected bool RefuseCatalogueTheCohortCannotUse(Catalogue catalogue, CohortIdentificationConfiguration cic)
     {
         if (catalogue.IsInternalDataset)
@@ -157,7 +184,11 @@ public enum CohortScriptRefusal
     /// <summary>No new name was given.</summary>
     EmptyName,
 
-    /// <summary>Another set of the cohort already has the name.</summary>
+    /// <summary>
+    /// No longer given. RenameCohortSet used to refuse a name another set had. It now adds a copy number to the
+    /// name. The value stays so that every later reason keeps its number.
+    /// </summary>
+    [Obsolete("No command gives this reason any more. RenameCohortSet adds a copy number to a taken name.")]
     NameTaken,
 
     /// <summary>The number of rows to keep is less than 1.</summary>
@@ -308,5 +339,26 @@ public enum CohortScriptRefusal
     LineFailed,
 
     /// <summary>Rebuild: a line ran but did not make the change it should.</summary>
-    LineHadNoEffect
+    LineHadNoEffect,
+
+    // A new reason goes at the end, so that the reasons before it keep their numbers for code built against an
+    // earlier version.
+
+    /// <summary>A warning of the check: a line gives a set a name that another set has, so the build adds "(Copy 1)" to it.</summary>
+    SetNameRepeated,
+
+    /// <summary>
+    /// A set's name, with RDMP's cic_&lt;id&gt;_ prefix and any copy number, is longer than the 500 characters RDMP
+    /// stores.
+    /// </summary>
+    SetNameTooLong,
+
+    /// <summary>Export: a file of an earlier export in the folder is read-only, or a folder has its name, so the export cannot replace it.</summary>
+    ExportFileCannotBeReplaced,
+
+    /// <summary>Export: the cohort holds half a character pair (a lone surrogate), which a file cannot hold.</summary>
+    TextCannotBeWritten,
+
+    /// <summary>Script: a Delete line removes a container that holds a set, which RDMP would leave outside the cohort.</summary>
+    DeleteLeavesASetBehind
 }

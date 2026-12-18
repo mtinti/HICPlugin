@@ -12,6 +12,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using Rdmp.Core.CommandExecution;
 using Rdmp.Core.Curation.Data;
 using Rdmp.Core.Curation.Data.Cohort;
@@ -91,9 +92,11 @@ public class ExecuteCommandBuildCohortFromScript : BasicCommandExecution
         }
 
         var cohort = runner.Cohort;
-        var warnings = checker.Warnings.Count == 0
-            ? ""
-            : $"{Environment.NewLine}{string.Join(Environment.NewLine, checker.Warnings)}";
+        // the check's warning about a repeated set name says which name a build would give. After the build the
+        // runner's notes give the names the sets really have, so that warning is left out here.
+        var remarks = runner.NameNotes
+            .Concat(checker.Warnings.Where(w => w.Reason != CohortScriptRefusal.SetNameRepeated).Select(w => w.ToString())).ToArray();
+        var warnings = remarks.Length == 0 ? "" : $"{Environment.NewLine}{string.Join(Environment.NewLine, remarks)}";
         try
         {
             Publish(cohort);

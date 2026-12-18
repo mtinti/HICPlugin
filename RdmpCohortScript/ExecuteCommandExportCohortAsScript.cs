@@ -8,6 +8,7 @@
 
 using System;
 using System.IO;
+using System.Linq;
 using System.Text;
 using Rdmp.Core.CommandExecution;
 using Rdmp.Core.Curation.Data;
@@ -66,7 +67,8 @@ public class ExecuteCommandExportCohortAsScript : BasicCommandExecution
             return;
 
         files.WriteTo(dir);
-        BasicActivator.Show($"Exported cohort {_cic.ID} \"{_cic.Name}\" to {dir.FullName}");
+        BasicActivator.Show($"Exported cohort {_cic.ID} \"{_cic.Name}\" to {dir.FullName}" +
+                            string.Concat(files.Notes.Select(n => $"{Environment.NewLine}{n}")));
     }
 
     private static string Sanitise(string name)

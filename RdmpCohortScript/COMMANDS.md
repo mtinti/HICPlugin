@@ -226,12 +226,12 @@ Example:
 
 ### RenameCohortSet
 
-Renames a set. RDMP keeps its cic_<id>_ prefix in front of the name.
+Renames a set. RDMP keeps its cic_<id>_ prefix in front of the name. Give each set of a cohort its own name: a set whose name another set already has gets that name with (Copy 1) at the end.
 
 Arguments:
 
 1. set (handle: AggregateConfiguration:$...): The set to rename
-2. name (text in quotes, or null): The new name, without RDMP's cic_<id>_ prefix
+2. name (text in quotes, or null): The new name, without RDMP's cic_<id>_ prefix. When another set already has the name, the set gets it with (Copy 1) at the end.
 
 Example:
 

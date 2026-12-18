@@ -116,7 +116,10 @@ runs as `rdmp cmd <Command> ...`.
 - After each line it checks that the line made its change.
 - If a line fails, the rebuild stops, names the line, and removes the partly built cohort and everything the run
   saved. It removes nothing else, so other people's cohorts on the same platform are safe, also one with the
-  same name.
+  same name. It finds what to remove from what the run saved, never from a name: a set whose name starts with
+  the new cohort's `cic_<id>_` prefix stays when the run did not make it. The run counts as its own only what
+  its lines saved on their own thread, and only the kinds of object a script makes. So an object that another
+  task of the same RDMP program saves in the meantime, for example a running extraction, stays.
 - In the desktop client, the rebuild does not ask about the containers it deletes, and restores that setting
   afterwards.
 - The lines do not refresh RDMP's list of objects. Each refresh loads every object on the platform again, so the
@@ -151,6 +154,17 @@ The export refuses, with a message and no files, a cohort that uses something th
 - a column name with a space, a quote, a dot or a brace, which cannot be part of a handle, and an extra column of
   a patient index table with a comma in its name, which cannot be listed
 - SQL that already contains the text `{$`, which the script uses for its markers
+- a set name that a cohort built from the script could not have (see below): RDMP stores at most 500 characters
+  for a set's name, and its `cic_<id>_` prefix counts
+- text with half a character pair, for example what is left of an emoji that was cut in two: no file can hold
+  it. The message shows the text just before it. A cohort stored on SQL Server cannot have one.
+
+The export writes its files under temporary names first, and puts them in place only when all of them could be
+written. For a list of cohorts that means the files of every cohort. While it puts them in place it keeps each
+earlier file aside, and puts the earlier files back when one file cannot be put in place. So a refused or
+failed export leaves an earlier export as it was. It refuses to replace a file of an earlier export that is
+marked read-only, or whose place a folder has taken. A file that replaces an earlier one keeps that file's
+access rights.
 
 The check and the rebuild refuse a script that breaks a rule of the format, for example a handle used before
 a line makes it, an existing object named with a different name, or SQL that uses a parameter no line declares
@@ -161,11 +175,45 @@ the rebuild or RDMP would meet later: a handle used after the `Delete` line of i
 declared twice on one owner, a set that joins two patient index tables, a patient index table that joins one,
 a `{$j}` marker for a table the set does not join, and a forced join to a table with no join to the set's
 tables. Each refusal has a reason code, `CohortScriptRefusal`, which tests and calling code use instead of the
-message.
+message. A reason keeps its number from one version to the next: none is removed or moved, and a new one goes
+at the end.
+
+The check refuses a `Delete` line for a container that holds a set at that point, directly or in a container
+below it. RDMP would delete the container and leave the set, saved but outside the cohort. An exported script
+deletes only the automatic containers it does not use, which hold no set.
 
 The check also warns, without refusing, about every `SetTopX` line. RDMP 9.3.0 builds a cohort set's Top X
 without an ORDER BY, so the patients it keeps are not fixed, and a rebuild may return others. The column to
 order by is kept for the set's graph and does not change this.
+
+In a script, each set of a cohort has its own name. RDMP adds ` (Copy 1)` to a name that another set already
+has, then ` (Copy 2)`, and the plugin follows the same rule in three places:
+
+- The export. Two sets of one cohort can share a name in RDMP, when a person renames a set and keeps its
+  `cic_<id>_` prefix. The export writes the first of them with its name and each later one with the first copy
+  number that no set of the cohort has. Its message names each set it wrote under another name, and the script
+  has a comment beside that set's `RenameCohortSet` line. A cohort built from the script has the new name. The
+  name of a set does not change which patients the set returns.
+- The `RenameCohortSet` line. When another set already has the name, the set gets the name with a copy number.
+  The build does not stop. RDMP looks at every set and graph on the platform, also outside the new cohort,
+  which the check cannot know before the cohort has its id. So the build's last message names each set that got
+  another name than the script gives, and says what has the name: another set of the cohort, or something
+  outside it.
+
+RDMP stores at most 500 characters for a set's name, and the `cic_<id>_` prefix and a copy number count. A
+longer name is refused in each place where it can come up:
+
+- The `RenameCohortSet` line refuses a name that is too long with the cohort's prefix.
+- The `AddCatalogueToCohortSet` and `AddPatientIndexTable` lines refuse when the first name of the new set is
+  too long. RDMP calls a new set "People in <catalogue>", with a copy number when another set has that name, and
+  saves the name before a rename line can change it.
+- The check refuses both kinds of line before anything is built. It does not know the new cohort's id yet, so it
+  measures with the shortest prefix the cohort can get: a new cohort's id is higher than every cohort's on the
+  platform.
+- The export measures the same way as the check, so it writes no script that the check would refuse for a name.
+  It refuses a cohort with such a name and writes no file. An earlier export in the folder stays as it was.
+- The check. It warns about a `RenameCohortSet` line that asks for a name another set of the script has, and
+  says which name the build gives. Give the set another name on that line to choose the name yourself.
 
 RDMP's user setting "always join everything" (`AlwaysJoinEverything`) makes RDMP join every main table of a
 set's catalogue when it runs the set, and list those tables as the set's forced joins. Nothing is saved for

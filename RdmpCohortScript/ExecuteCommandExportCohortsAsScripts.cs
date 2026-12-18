@@ -57,11 +57,26 @@ public class ExecuteCommandExportCohortsAsScripts : BasicCommandExecution
                 "Replace exports"))
             return;
 
-        foreach (var (files, folder) in exports)
-            files.WriteTo(folder);
+        // every file of every cohort is written under a temporary name first. Only when all of them could be
+        // written does any earlier export get replaced, and a file that cannot be put in place puts the others back.
+        var staged = new List<StagedCohortExport>();
+        try
+        {
+            foreach (var (files, folder) in exports)
+                staged.Add(files.Stage(folder));
+        }
+        catch
+        {
+            foreach (var export in Enumerable.Reverse(staged))
+                export.Discard();
+            throw;
+        }
+
+        StagedCohortExport.ReplaceAll(staged);
 
         BasicActivator.Show($"Exported {exports.Count} cohort(s):{Environment.NewLine}" + string.Join(Environment.NewLine,
-            exports.Select(e => $"cohort {e.Files.Cohort.ID} \"{e.Files.Cohort.Name}\" to {e.Folder.FullName}")));
+            exports.Select(e => $"cohort {e.Files.Cohort.ID} \"{e.Files.Cohort.Name}\" to {e.Folder.FullName}" +
+                                string.Concat(e.Files.Notes.Select(n => $"{Environment.NewLine}  {n}")))));
     }
 
     private List<(CohortExportFiles Files, DirectoryInfo Folder)> Prepare(FileInfo listFile, List<CohortScriptProblem> problems)

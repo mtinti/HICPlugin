@@ -1,8 +1,10 @@
 // Writes a cohort as a format 1 build script (COHORT-SCRIPT-FORMAT.md). The lines follow the order of section 8:
 // the create line, project links, cohort settings and parameters, patient index tables, the tree from the root
 // down with each container's order lines after its children, deletes of unused automatic containers, and the
-// disabled flags last. Text is written exactly as RDMP stores it; the only change is the {$j} marker for the
-// ix<joinable id> alias in SQL, which the rebuild replaces with the new id.
+// disabled flags last. Text is written exactly as RDMP stores it, with two changes. The first is the {$j} marker for
+// the ix<joinable id> alias in SQL, which the rebuild replaces with the new id. The second is the name of a set whose
+// name another set of the cohort also has: the script gives each set its own name, so the later set is written with
+// " (Copy 1)" at the end of its name, by RDMP's own rule for a taken name.
 
 using System;
 using System.Collections.Generic;
@@ -44,19 +46,57 @@ internal sealed class BuildScriptWriter
     private readonly List<string> _disabled = new();
     private readonly HashSet<string> _handles = new();
 
+    // set names, without RDMP's prefix: every name the cohort's sets have, and the names written so far
+    private HashSet<string> _namesInCohort = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _namesWritten = new(StringComparer.Ordinal);
+    private readonly List<string> _notes = new();
+    private bool _built;
+    private Exception _refusal;
+
+    // the names a build gives the sets of this script, line by line, as the check works them out
+    private readonly CohortSetNameTracker _builtNames;
+
     public BuildScriptWriter(CohortIdentificationConfiguration cic, IRDMPPlatformRepositoryServiceLocator locator)
     {
         _cic = cic;
         _locator = locator;
         _joinableIds = cic.GetAllJoinables().Select(j => j.ID.ToString()).ToHashSet();
+        _builtNames = new CohortSetNameTracker(locator.CatalogueRepository);
     }
 
     /// <summary>The script lines, without the YAML around them.</summary>
     public IReadOnlyList<string> Lines()
     {
-        if (_lines.Count == 0)
-            Build();
+        // a build that stopped half-way has left lines behind, so a second call must not return them
+        if (_refusal != null)
+            throw _refusal;
+
+        if (!_built)
+        {
+            try
+            {
+                Build();
+            }
+            catch (Exception e)
+            {
+                _refusal = e;
+                throw;
+            }
+
+            _built = true;
+        }
+
         return _lines;
+    }
+
+    /// <summary>
+    /// One sentence for each set that the script gives another name than the cohort has, because two sets of the
+    /// cohort share a name. Empty for most cohorts.
+    /// </summary>
+    public IReadOnlyList<string> Notes()
+    {
+        Lines();
+        return _notes;
     }
 
     /// <summary>The whole build.script.yaml document.</summary>
@@ -96,6 +136,9 @@ internal sealed class BuildScriptWriter
             automatic[0] != null ? Handle("c", automatic[0].ID) : Reserve("$cx1"),
             automatic[1] != null ? Handle("c", automatic[1].ID) : Reserve("$cx2")
         };
+
+        _namesInCohort = _cic.GetAllJoinables().Select(j => j.AggregateConfiguration).Concat(SetsUnder(root))
+            .Select(StoredName).ToHashSet(StringComparer.Ordinal);
 
         var cicHandle = Handle("cic", _cic.ID);
         var rootHandle = Handle("c", root.ID);
@@ -193,6 +236,7 @@ internal sealed class BuildScriptWriter
             $"CohortAggregateContainer:{containerHandle}", $"Catalogue:{catalogue.ID}", ScriptLine.QuoteText(catalogue.Name),
             ScriptLine.QuoteText(identifierName), "false"
         }, handle, DimensionHandle(handle, identifier));
+        RefuseAFirstNameRdmpCannotStore(set, handle, catalogue);
 
         foreach (var use in set.PatientIndexJoinablesUsed)
             Add("UsePatientIndexTable", new[]
@@ -238,6 +282,7 @@ internal sealed class BuildScriptWriter
             extraNames.Length == 0 ? "null" : ScriptLine.QuoteText(string.Join(",", extraNames)),
             "false"
         }, handles.ToArray());
+        RefuseAFirstNameRdmpCannotStore(table, handle, catalogue);
 
         WriteAggregateBody(table, handle, catalogue);
     }
@@ -245,11 +290,34 @@ internal sealed class BuildScriptWriter
     private void WriteAggregateBody(AggregateConfiguration aggregate, string handle, Catalogue catalogue)
     {
         // the rename comes straight after the set is made, so only one set at a time holds the default name.
-        // Only the first prefix goes: a set of a cloned cohort is called cic_<clone id>_cic_<first cohort id>_<name>,
-        // and the rest is kept as part of the name
-        var shortName = Regex.Replace(aggregate.Name ?? "", @"^cic_\d+_", "");
-        if (shortName != $"People in {catalogue}")
+        // The first set written keeps a name that several sets share. A later one gets the first "(Copy n)" that
+        // no set of the cohort has, which is the name a build would give it anyway.
+        var storedName = StoredName(aggregate);
+        var shortName = CohortSetNames.Free(storedName,
+            n => _namesWritten.Contains(n) || (n != storedName && _namesInCohort.Contains(n)));
+        _namesWritten.Add(shortName);
+
+        if (shortName != CohortSetNames.FirstName(catalogue))
+        {
+            // the check would refuse this line, so the export stops before it writes a file
+            _builtNames.Give(handle, shortName, 0);
+            var length = _builtNames.LengthInANewCohort(shortName);
+            if (length > CohortSetNames.MaxLength)
+                throw new CohortScriptExportException(CohortScriptRefusal.SetNameTooLong, shortName != storedName
+                    ? $"Set {aggregate.ID} has the same name as another set of cohort {_cic.ID} \"{_cic.Name}\". A build script gives each set its own name, by adding a copy number, but this name is too long for one: with the prefix of a new cohort it would have at least {length} characters, and RDMP stores at most {CohortSetNames.MaxLength}. Give one of the two sets another name in RDMP, then export again."
+                    : $"The name of set {aggregate.ID} of cohort {_cic.ID} \"{_cic.Name}\" is too long for a cohort built from a script. With the prefix of a new cohort it would have at least {length} characters, and RDMP stores at most {CohortSetNames.MaxLength}. Give the set a name that is at least {length - CohortSetNames.MaxLength} character(s) shorter in RDMP, then export again.");
+
             Add("RenameCohortSet", new[] { $"AggregateConfiguration:{handle}", ScriptLine.QuoteText(shortName) });
+        }
+
+        if (shortName != storedName)
+        {
+            _notes.Add($"Set {aggregate.ID} is written as \"{shortName}\", because the cohort has another set called \"{storedName}\". A cohort built from the script has the new name.");
+            // the name is quoted as in the line itself, because a comment must stay on one line and some
+            // characters, for example U+2028, end a line in YAML
+            if (shortName != CohortSetNames.FirstName(catalogue))
+                _comments[_lines.Count - 1] = $"the cohort has another set called {YamlText.DoubleQuoted(storedName)}, and a script gives each set its own name";
+        }
 
         SetIfGiven($"AggregateConfiguration:{handle}", "Description", aggregate.Description);
 
@@ -378,7 +446,31 @@ internal sealed class BuildScriptWriter
         return identifiers[0];
     }
 
+    // RDMP saves a new set under its first name before the script's rename line runs, so a build stops on the set
+    // line when RDMP cannot store that name
+    private void RefuseAFirstNameRdmpCannotStore(AggregateConfiguration aggregate, string handle, Catalogue catalogue)
+    {
+        var plain = CohortSetNames.FirstName(catalogue);
+        var first = _builtNames.Give(handle, plain, 0);
+        var length = _builtNames.LengthInANewCohort(first);
+        if (length > CohortSetNames.MaxLength)
+            throw new CohortScriptExportException(CohortScriptRefusal.SetNameTooLong,
+                $"Set {aggregate.ID} of cohort {_cic.ID} \"{_cic.Name}\" cannot be built from a script. RDMP first calls a new set \"People in <catalogue name>\"{(first != plain ? " with a copy number" : "")}, and saves that name before the script can change it. For catalogue {catalogue.ID} the name would have at least {length} characters with the prefix of a new cohort, and RDMP stores at most {CohortSetNames.MaxLength}. Give the catalogue a name that is at least {length - CohortSetNames.MaxLength} character(s) shorter, then export again.");
+    }
+
     private static Catalogue CatalogueOf(AggregateConfiguration aggregate) => (Catalogue)aggregate.Catalogue;
+
+    // Only the first prefix goes: a set of a cloned cohort is called cic_<clone id>_cic_<first cohort id>_<name>, and
+    // the rest is kept as part of the name
+    private static string StoredName(AggregateConfiguration aggregate) => Regex.Replace(aggregate.Name ?? "", @"^cic_\d+_", "");
+
+    private static IEnumerable<AggregateConfiguration> SetsUnder(CohortAggregateContainer container) =>
+        container.GetOrderedContents().SelectMany(content => content switch
+        {
+            AggregateConfiguration set => new[] { set },
+            CohortAggregateContainer child => SetsUnder(child),
+            _ => Enumerable.Empty<AggregateConfiguration>()
+        });
 
     private static string DimensionHandle(string aggregateHandle, AggregateDimension dimension)
     {

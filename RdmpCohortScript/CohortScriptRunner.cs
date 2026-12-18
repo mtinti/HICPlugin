@@ -76,13 +76,27 @@ internal sealed class CohortScriptRunner
     private readonly Dictionary<string, Type> _commandTypes;
     private IMapsDirectlyToDatabaseTable _deleting;
 
-    // every object this run's lines saved, in order, from the repositories' Inserting events. Each RDMP session has
-    // its own repository objects, so another session's work never appears here: this is what the run owns.
+    // every object this run's lines saved, in order, from the repositories' Inserting events. Another RDMP program
+    // has its own repository objects, so its work never appears here. Another task of this program, for example a
+    // running extraction in the desktop client, saves through the same repository objects on its own thread, so
+    // only saves on the thread that runs the line are recorded. The lines run their commands on that thread.
     private readonly List<IMapsDirectlyToDatabaseTable> _made = new();
     private readonly List<IMapsDirectlyToDatabaseTable> _madeByLine = new();
 
     /// <summary>The cohort the first line made, once it has run.</summary>
     public CohortIdentificationConfiguration Cohort { get; private set; }
+
+    // the name each set gets when only the script's own sets count, as the check works it out, and the name a
+    // RenameCohortSet line asked for
+    private readonly CohortSetNameTracker _namesByTheScript;
+    private readonly Dictionary<string, string> _namesAskedFor = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// One sentence for each set that the build gave another name than its line asks for. RDMP adds a copy number
+    /// when anything on the platform already has the name: another set of the script, or something outside the new
+    /// cohort, which the check cannot know before the cohort has its id. Each sentence says what has the name.
+    /// </summary>
+    public List<string> NameNotes { get; } = new();
 
     private readonly bool _acceptRenamed;
 
@@ -93,6 +107,7 @@ internal sealed class CohortScriptRunner
         _commandActivator = new NoPublishActivator(activator);
         _repository = activator.RepositoryLocator.CatalogueRepository;
         _newCohortName = newCohortName;
+        _namesByTheScript = new CohortSetNameTracker(_repository);
 
         _commandTypes = CommandTypes(activator);
     }
@@ -130,6 +145,8 @@ internal sealed class CohortScriptRunner
                 RunLine(line, first);
                 first = false;
             }
+
+            NoteNamesThatDiffer();
         }
         catch (Exception e)
         {
@@ -163,8 +180,15 @@ internal sealed class CohortScriptRunner
         IAtomicCommand command;
         var repositories = new IRepository[] { _repository, _activator.RepositoryLocator.DataExportRepository }
             .Where(r => r != null).Distinct().ToArray();
+        var lineThread = Environment.CurrentManagedThreadId;
+        void RecordedOnThisThread(object sender, IMapsDirectlyToDatabaseTableEventArgs e)
+        {
+            if (Environment.CurrentManagedThreadId == lineThread)
+                Recorded(sender, e);
+        }
+
         foreach (var repository in repositories)
-            repository.Inserting += Recorded;
+            repository.Inserting += RecordedOnThisThread;
         try
         {
             command = Execute(line, definition, arguments);
@@ -172,11 +196,65 @@ internal sealed class CohortScriptRunner
         finally
         {
             foreach (var repository in repositories)
-                repository.Inserting -= Recorded;
+                repository.Inserting -= RecordedOnThisThread;
         }
 
         Bind(line, arguments, command, before);
-        Verify(line, arguments);
+        Verify(line, arguments, command);
+        FollowName(line);
+    }
+
+    // records the name the line gives a set by the script alone
+    private void FollowName(ScriptFileLine line)
+    {
+        var l = line.Parsed;
+        switch (l.Command)
+        {
+            case "AddCatalogueToCohortSet" or "AddPatientIndexTable":
+                var made = Get<AggregateConfiguration>($"AggregateConfiguration:{_ids[l.Handles[0]]}");
+                _namesByTheScript.Give(l.Handles[0], CohortSetNames.FirstName(made.Catalogue), line.FileLine);
+                break;
+            case "RenameCohortSet" when !l.Arguments[1].IsNull:
+                var renamed = l.Arguments[0].Text[(l.Arguments[0].Text.IndexOf(':') + 1)..];
+                _namesByTheScript.Give(renamed, l.Arguments[1].Text, line.FileLine);
+                _namesAskedFor[renamed] = l.Arguments[1].Text;
+                break;
+        }
+    }
+
+    // A set with a rename line should have the name the line asks for. A set without one should have the first
+    // name RDMP gives it when only the script's own sets count. The cohort is built and stays whatever this finds,
+    // so a failure to read here is a note and never a failed build.
+    private void NoteNamesThatDiffer()
+    {
+        try
+        {
+            var prefix = $"cic_{Cohort.ID}_";
+            var all = _repository.GetAllObjects<AggregateConfiguration>();
+            var ownSets = _namesByTheScript.Names.Where(n => _ids.ContainsKey(n.Set)).Select(n => _ids[n.Set]).ToHashSet();
+            foreach (var (handle, byTheScript) in _namesByTheScript.Names)
+            {
+                if (!_ids.TryGetValue(handle, out var id) || all.FirstOrDefault(a => a.ID == id) is not { } set)
+                    continue;
+
+                var expected = _namesAskedFor.GetValueOrDefault(handle, byTheScript);
+                var actual = set.Name.StartsWith(prefix, StringComparison.Ordinal) ? set.Name[prefix.Length..] : set.Name;
+                if (actual == expected)
+                    continue;
+
+                var holder = all.FirstOrDefault(a => a.ID != id && a.Name == $"{prefix}{expected}");
+                var why = holder == null
+                    ? "The name was taken when the line ran"
+                    : ownSets.Contains(holder.ID)
+                        ? $"Set {holder.ID} of this cohort has that name"
+                        : $"A set or a graph outside this cohort (aggregate {holder.ID}) has the name \"{prefix}{expected}\"";
+                NameNotes.Add($"Set {set.ID} is called \"{actual}\", not \"{expected}\" as the script gives it. {why}, and RDMP adds a copy number to a name that is taken.");
+            }
+        }
+        catch (Exception e)
+        {
+            NameNotes.Add($"The cohort is built, but its set names could not be compared with the script: {e.Message}");
+        }
     }
 
     private void Recorded(object sender, IMapsDirectlyToDatabaseTableEventArgs e)
@@ -409,7 +487,7 @@ internal sealed class CohortScriptRunner
     }
 
     // the check after a line that changes rather than creates
-    private void Verify(ScriptFileLine line, string[] arguments)
+    private void Verify(ScriptFileLine line, string[] arguments, IAtomicCommand command)
     {
         string problem = null;
         switch (line.Parsed.Command)
@@ -449,8 +527,13 @@ internal sealed class CohortScriptRunner
                     problem = $"Cohort {Cohort.ID} is not linked to project {projectId}.";
                 break;
             case "RenameCohortSet":
+                // the name of the line, or that name with "(Copy n)" when another set had it
                 var renamed = Get<AggregateConfiguration>(arguments[0]);
-                if (renamed.Name != $"cic_{Cohort.ID}_{arguments[1]}")
+                var wanted = $"cic_{Cohort.ID}_{arguments[1]}";
+                var rename = (ExecuteCommandRenameCohortSet)command;
+                var copy = rename.NameWasTaken && renamed.Name.StartsWith($"{wanted} (Copy ", StringComparison.Ordinal) &&
+                           renamed.Name == $"cic_{Cohort.ID}_{rename.NameGiven}";
+                if (renamed.Name != wanted && !copy)
                     problem = $"Set {renamed.ID} is called \"{renamed.Name}\".";
                 break;
             case "SetFilterSource":
